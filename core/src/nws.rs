@@ -16,7 +16,8 @@ fn http_agent() -> ureq::Agent {
         .into()
 }
 
-/// Fetch fresh (<90 min) measured observation from the nearest 3 NWS stations (C1, #5).
+/// Freshest measurement (<90 min) from the nearest 3 NWS stations. `Ok(None)` means the stations
+/// answered but have nothing recent; `Err` means none could be reached.
 pub fn fetch_observation(place: &Place, cache: Option<&Cache>) -> Result<Option<Observation>, String> {
     if !place.is_us() {
         return Ok(None);
@@ -24,15 +25,21 @@ pub fn fetch_observation(place: &Place, cache: Option<&Cache>) -> Result<Option<
     let agent = http_agent();
     let stations = resolve_stations(&agent, place, cache)?;
     let now = now_unix();
+    let mut answered = false;
+    let mut error = None;
 
     for (station_id, station_name) in stations.into_iter().take(3) {
         let obs_url = format!("https://api.weather.gov/stations/{station_id}/observations/latest");
-        let Ok(mut resp) = agent
+        let mut resp = match agent
             .get(&obs_url)
             .header("Accept", "application/geo+json")
             .call()
-        else {
-            continue;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                error = Some(friendly_http_error(&e));
+                continue;
+            }
         };
         let Ok(body) = resp.body_mut().read_to_string() else {
             continue;
@@ -40,11 +47,15 @@ pub fn fetch_observation(place: &Place, cache: Option<&Cache>) -> Result<Option<
         let Ok(val) = serde_json::from_str::<Value>(&body) else {
             continue;
         };
+        answered = true;
         if let Some(obs) = parse_observation(&val, &station_id, &station_name, now) {
             return Ok(Some(obs));
         }
     }
-    Ok(None)
+    match error {
+        Some(e) if !answered => Err(e),
+        _ => Ok(None),
+    }
 }
 
 fn parse_observation(val: &Value, station_id: &str, station_name: &str, now: i64) -> Option<Observation> {
@@ -87,9 +98,9 @@ fn resolve_stations(
     cache: Option<&Cache>,
 ) -> Result<Vec<(String, String)>, String> {
     if let Some(c) = cache
-        && let Some(pt) = c.get_nws_point(place.lat, place.lon)
+        && let Some(list) = c.get_nws_stations(place.lat, place.lon)
     {
-        return Ok(vec![(pt.station_id, pt.station_name)]);
+        return Ok(list);
     }
 
     let pts_url = format!("https://api.weather.gov/points/{:.2},{:.2}", place.lat, place.lon);
@@ -134,10 +145,8 @@ fn resolve_stations(
         }
     }
 
-    if let Some((first_id, first_name)) = out.first()
-        && let Some(c) = cache
-    {
-        c.put_nws_point(place.lat, place.lon, first_id, first_name);
+    if let Some(c) = cache {
+        c.put_nws_stations(place.lat, place.lon, &out);
     }
     Ok(out)
 }
@@ -162,17 +171,19 @@ pub fn fetch_active_alerts(place: &Place) -> Result<Vec<Alert>, String> {
         .read_to_string()
         .map_err(|e| format!("nws alerts read: {e}"))?;
     let val: Value = serde_json::from_str(&body).map_err(|e| format!("nws alerts json: {e}"))?;
-    Ok(parse_alerts_geojson(&val, now_unix()))
+    parse_alerts_geojson(&val, now_unix())
 }
 
-pub fn parse_alerts_geojson(val: &Value, now: i64) -> Vec<Alert> {
-    let Some(features) = val.get("features").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    features
+/// A reply without a feature list is an error, not an all-clear.
+pub fn parse_alerts_geojson(val: &Value, now: i64) -> Result<Vec<Alert>, String> {
+    let features = val
+        .get("features")
+        .and_then(|v| v.as_array())
+        .ok_or("Unexpected reply from NWS")?;
+    Ok(features
         .iter()
         .filter_map(|f| parse_alert_feature(f, now))
-        .collect()
+        .collect())
 }
 
 /// One alert feature, or `None` for tests, drafts, and expired alerts.
@@ -334,7 +345,8 @@ mod tests {
             ]
         });
 
-        let alerts = parse_alerts_geojson(&json, now);
+        assert!(parse_alerts_geojson(&serde_json::json!({"title": "error"}), now).is_err());
+        let alerts = parse_alerts_geojson(&json, now).unwrap();
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].ends, None); // C2: null ends preserved as None ("until further notice")
         assert_eq!(alerts[0].references, vec!["urn:oid:flood-1"]);

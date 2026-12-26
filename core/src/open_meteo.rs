@@ -74,7 +74,7 @@ pub fn fetch_all(place: &Place) -> Result<OpenMeteoData, String> {
     if hours.is_empty() {
         return Err("open-meteo returned no valid forecast hours".into());
     }
-    let minutely_15 = parse_minutely_15(&forecast);
+    let minutely_15 = parse_minutely_15(&forecast, &hours);
     let sun_events = parse_sun_events(&forecast);
 
     let (has_ensemble, ensemble_members) = match ens_val {
@@ -88,7 +88,7 @@ pub fn fetch_all(place: &Place) -> Result<OpenMeteoData, String> {
     // Recompute precipitation kind AFTER ensemble merge so cold hollow-only hours are Snow (#1)
     for slot in &mut hours {
         slot.precip_kind = classify_precip_kind(
-            slot.weather_code,
+            slot.weather_code.unwrap_or(0),
             slot.temp_c,
             slot.snow_cm,
             slot.precip_mm,
@@ -159,12 +159,18 @@ pub fn parse_hourly(root: &Value) -> Result<Vec<HourSlot>, String> {
             continue;
         };
 
-        // Open-Meteo precipitation/snowfall at index i+1 is the sum over [ts_i, ts_{i+1}) (#3)
-        let p_idx = if i + 1 < n { i + 1 } else { i };
-        let precip_mm = opt_f64(hourly, "precipitation", p_idx).unwrap_or(0.0).max(0.0);
+        // Precipitation at index i+1 is the sum over [ts_i, ts_{i+1}), so the last hour has none and
+        // is left out
+        let p_idx = i + 1;
+        if p_idx == n {
+            break;
+        }
+        let precip = opt_f64(hourly, "precipitation", p_idx);
+        let precip_mm = precip.unwrap_or(0.0).max(0.0);
         let snow_cm = opt_f64(hourly, "snowfall", p_idx).unwrap_or(0.0).max(0.0);
-        let code = opt_i64(hourly, "weather_code", i).unwrap_or(0).clamp(0, 99) as u8;
-        let precip_kind = classify_precip_kind(code, temp_c, snow_cm, precip_mm, precip_mm);
+        let weather_code = interval_code(hourly, i);
+        let precip_kind =
+            classify_precip_kind(weather_code.unwrap_or(0), temp_c, snow_cm, precip_mm, precip_mm);
 
         out.push(HourSlot {
             ts,
@@ -173,33 +179,45 @@ pub fn parse_hourly(root: &Value) -> Result<Vec<HourSlot>, String> {
             temp_p25_c: temp_c - 0.4,
             temp_p75_c: temp_c + 0.4,
             temp_p90_c: temp_c + 0.8,
-            feels_c: opt_f64(hourly, "apparent_temperature", i).unwrap_or(temp_c),
-            dew_point_c: opt_f64(hourly, "dew_point_2m", i).unwrap_or(temp_c - 2.0),
+            feels_c: opt_f64(hourly, "apparent_temperature", i),
+            dew_point_c: opt_f64(hourly, "dew_point_2m", i),
             precip_mm,
+            precip_known: precip.is_some(),
             precip_p90_mm: precip_mm,
             precip_prob: opt_i64(hourly, "precipitation_probability", p_idx)
                 .unwrap_or(0)
                 .clamp(0, 100) as u8,
             snow_cm,
             precip_kind,
-            wind_kmh: opt_f64(hourly, "wind_speed_10m", i).unwrap_or(0.0).max(0.0),
-            gust_kmh: opt_f64(hourly, "wind_gusts_10m", i).unwrap_or(0.0).max(0.0),
-            wind_deg: opt_i64(hourly, "wind_direction_10m", i)
-                .unwrap_or(0)
-                .rem_euclid(360) as u16,
-            cloud_pct: opt_i64(hourly, "cloud_cover", i).unwrap_or(0).clamp(0, 100) as u8,
+            wind_kmh: opt_f64(hourly, "wind_speed_10m", i).map(|v| v.max(0.0)),
+            gust_kmh: opt_f64(hourly, "wind_gusts_10m", i).map(|v| v.max(0.0)),
+            wind_deg: opt_i64(hourly, "wind_direction_10m", i).map(|d| d.rem_euclid(360) as u16),
+            // Only shades the strip, so an unknown sky is drawn flat
+            cloud_pct: opt_i64(hourly, "cloud_cover", i).unwrap_or(100).clamp(0, 100) as u8,
             is_day: opt_i64(hourly, "is_day", i).unwrap_or(1) != 0,
-            weather_code: code,
+            weather_code,
             pressure_hpa: opt_f64(hourly, "pressure_msl", i),
             uv_index: opt_f64(hourly, "uv_index", i).map(|v| v.max(0.0)),
             aqi_us: None,
             pm25: None,
+            spread_estimated: true,
         });
     }
     Ok(out)
 }
 
-fn parse_minutely_15(root: &Value) -> Vec<Min15Slot> {
+/// The weather code for the hour starting at index `i`. Rain, snow, and freezing codes describe the hour
+/// before their timestamp, like the accumulations; sky codes describe the moment itself.
+fn interval_code(hourly: &Value, i: usize) -> Option<u8> {
+    let at = |i| opt_i64(hourly, "weather_code", i).map(|c| c.clamp(0, 99) as u8);
+    match (at(i), at(i + 1)) {
+        (Some(now), Some(next)) if now >= 51 || next >= 51 => Some(next),
+        (now, next) => now.or(next),
+    }
+}
+
+/// Slots without a precipitation value are left out rather than shown as dry.
+fn parse_minutely_15(root: &Value, hours: &[HourSlot]) -> Vec<Min15Slot> {
     let Some(m15) = root.get("minutely_15") else {
         return Vec::new();
     };
@@ -210,16 +228,23 @@ fn parse_minutely_15(root: &Value) -> Vec<Min15Slot> {
     let mut out = Vec::with_capacity(n);
     for (i, tval) in times.iter().enumerate() {
         let Some(ts) = tval.as_i64() else { continue };
-        // Shift preceding-interval accumulation by 1 slot so bar at ts represents [ts, ts+15m) (#3)
-        let p_idx = if i + 1 < n { i + 1 } else { i };
-        let precip_mm = opt_f64(m15, "precipitation", p_idx).unwrap_or(0.0).max(0.0) * 4.0;
+        // The value for [ts, ts + 15 min) is stored at the next index. As a rate in mm/h.
+        let p_idx = i + 1;
+        let Some(precip) = opt_f64(m15, "precipitation", p_idx) else {
+            continue;
+        };
+        let precip_mm = precip.max(0.0) * 4.0;
         let snow_cm = opt_f64(m15, "snowfall", p_idx).unwrap_or(0.0).max(0.0);
-        let temp_c = opt_f64(m15, "temperature_2m", i).unwrap_or(5.0);
-        let code = opt_i64(m15, "weather_code", i).unwrap_or(0).clamp(0, 99) as u8;
+        let hour = hours.iter().find(|h| h.ts <= ts && ts < h.ts + 3600);
+        let Some(temp_c) = opt_f64(m15, "temperature_2m", i).or(hour.map(|h| h.temp_c)) else {
+            continue;
+        };
+        let code = opt_i64(m15, "weather_code", p_idx).unwrap_or(0).clamp(0, 99) as u8;
         let precip_kind = if precip_mm < 0.05 {
             PrecipKind::None
         } else {
-            classify_precip_kind(code, temp_c, snow_cm, precip_mm, precip_mm)
+            // Water and snow for the same 15 minutes
+            classify_precip_kind(code, temp_c, snow_cm, precip, precip_mm)
         };
         out.push(Min15Slot {
             ts,
@@ -267,7 +292,8 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
 }
 
 /// Applies real ensemble spread (control run + perturbed members) to matching hours.
-/// Returns `(has_ensemble, member_count)`. Unmatched trailing hours receive honest fallback spread (C8).
+/// Returns `(has_ensemble, member_count)`, the count being the fewest runs behind any matched hour. Hours
+/// without runs get a guessed spread and are marked `spread_estimated`.
 pub fn apply_ensemble(hours: &mut [HourSlot], ens: &Value) -> (bool, u16) {
     let now = now_unix();
     let Some(hourly) = ens.get("hourly").and_then(|v| v.as_object()) else {
@@ -305,7 +331,7 @@ pub fn apply_ensemble(hours: &mut [HourSlot], ens: &Value) -> (bool, u16) {
 
     let mut buf = Vec::with_capacity(temp_members.len());
     let mut pbuf = Vec::with_capacity(precip_members.len());
-    let mut matched = 0usize;
+    let mut fewest = usize::MAX;
 
     for slot in hours.iter_mut() {
         if let Some(&idx) = ts_to_idx.get(&slot.ts) {
@@ -316,7 +342,8 @@ pub fn apply_ensemble(hours: &mut [HourSlot], ens: &Value) -> (bool, u16) {
                 }
             }
             if buf.len() >= 4 {
-                matched += 1;
+                fewest = fewest.min(buf.len());
+                slot.spread_estimated = false;
                 buf.sort_by(|a, b| a.total_cmp(b));
                 let p50 = quantile(&buf, 0.50);
                 // Bias-center ensemble spread fully on deterministic temp_c so p10 <= temp_c <= p90 ALWAYS holds (C7)
@@ -330,8 +357,8 @@ pub fn apply_ensemble(hours: &mut [HourSlot], ens: &Value) -> (bool, u16) {
             }
 
             if precip_members.len() >= 4 {
-                // Shift by +1 index to match preceding-hour accumulation alignment (#3)
-                let p_idx = (idx + 1).min(times.len().saturating_sub(1));
+                // The next index holds this hour's sum. Past the end there is none.
+                let p_idx = idx + 1;
                 pbuf.clear();
                 for m in &precip_members {
                     if let Some(val) = m.get(p_idx).and_then(|v| v.as_f64()) {
@@ -340,12 +367,7 @@ pub fn apply_ensemble(hours: &mut [HourSlot], ens: &Value) -> (bool, u16) {
                 }
                 if pbuf.len() >= 4 {
                     pbuf.sort_by(|a, b| a.total_cmp(b));
-                    let p50 = quantile(&pbuf, 0.50);
-                    let p90 = quantile(&pbuf, 0.90);
-                    slot.precip_p90_mm = p90.max(slot.precip_mm);
-                    if slot.precip_mm < 0.05 && p50 >= 0.05 {
-                        slot.precip_mm = p50;
-                    }
+                    slot.precip_p90_mm = quantile(&pbuf, 0.90).max(slot.precip_mm);
                 }
             }
         } else {
@@ -354,14 +376,15 @@ pub fn apply_ensemble(hours: &mut [HourSlot], ens: &Value) -> (bool, u16) {
         }
     }
 
-    if matched > 0 {
-        (true, temp_members.len() as u16)
+    if fewest < usize::MAX {
+        (true, fewest as u16)
     } else {
         (false, 0)
     }
 }
 
 fn apply_fallback_slot(h: &mut HourSlot, now: i64) {
+    h.spread_estimated = true;
     let lead_days = ((h.ts - now).max(0) as f64) / 86_400.0;
     let half_80 = 0.7 + lead_days * 0.55;
     let half_50 = half_80 * 0.52;
@@ -539,24 +562,71 @@ mod tests {
     }
 
     #[test]
+    fn phase_follows_the_hour_the_precipitation_fell_in() {
+        // Rain, then freezing rain, then snow. Each total and code is stamped at the end of its hour.
+        let forecast: Value = serde_json::json!({
+            "hourly": {
+                "time": [0, 3600, 7200, 10800],
+                "temperature_2m": [2.0, 0.4, -0.5, -2.0],
+                "precipitation": [0.0, 1.0, 1.0, 1.4],
+                "snowfall": [0.0, 0.0, 0.0, 0.98],
+                "weather_code": [3, 61, 66, 73]
+            },
+            "minutely_15": {
+                "time": [0, 900, 1800],
+                "precipitation": [0.0, 0.5, null],
+                "weather_code": [3, 61, 61]
+            }
+        });
+        let hours = parse_hourly(&forecast).unwrap();
+        let kinds: Vec<_> = hours.iter().map(|h| h.precip_kind).collect();
+        assert_eq!(kinds, [PrecipKind::Rain, PrecipKind::Freezing, PrecipKind::Snow]);
+        let m15 = parse_minutely_15(&forecast, &hours);
+        assert_eq!(m15.len(), 1);
+        assert_eq!((m15[0].precip_mm, m15[0].precip_kind), (2.0, PrecipKind::Rain));
+    }
+
+    #[test]
+    fn dry_forecast_with_wet_runs_stays_dry_with_a_chance() {
+        let mut hours = parse_hourly(&serde_json::json!({"hourly": {
+            "time": [0, 3600], "temperature_2m": [5.0, 5.0], "precipitation": [0.0, 0.0]
+        }}))
+        .unwrap();
+        let mut ens = serde_json::json!({"hourly": {"time": [0, 3600]}});
+        for m in 1..=5 {
+            ens["hourly"][format!("temperature_2m_member{m:02}")] = serde_json::json!([5.0, 5.0]);
+            ens["hourly"][format!("precipitation_member{m:02}")] = serde_json::json!([0.0, 2.0]);
+        }
+        apply_ensemble(&mut hours, &ens);
+        assert_eq!((hours[0].precip_mm, hours[0].precip_p90_mm), (0.0, 2.0));
+    }
+
+    #[test]
     fn skips_null_temperature_and_keeps_line_inside_band() {
         let forecast: Value = serde_json::json!({
             "hourly": {
-                "time": [1000, 4600, 8200],
-                "temperature_2m": [2.1, null, 4.0],
-                "precipitation": [0.0, 1.5, 0.0],
-                "snowfall": [0.0, 0.0, 0.0],
-                "weather_code": [3, 61, 1],
-                "cloud_cover": [80, 90, 20],
-                "is_day": [1, 1, 0],
-                "wind_speed_10m": [10.0, 12.0, 8.0],
-                "wind_gusts_10m": [18.0, 20.0, 14.0],
-                "wind_direction_10m": [200.0, 210.0, 220.0]
+                "time": [1000, 4600, 8200, 11800],
+                "temperature_2m": [2.1, null, 4.0, 5.0],
+                "precipitation": [0.0, 1.5, 0.0, null],
+                "snowfall": [0.0, 0.0, 0.0, 0.0],
+                "weather_code": [3, 61, 1, 2],
+                "cloud_cover": [80, 90, 20, 10],
+                "is_day": [1, 1, 0, 0],
+                "wind_speed_10m": [10.0, 12.0, null, 9.0],
+                "wind_gusts_10m": [18.0, 20.0, 14.0, 15.0],
+                "wind_direction_10m": [200.0, 210.0, 220.0, 230.0]
             }
         });
         let mut hours = parse_hourly(&forecast).unwrap();
-        assert_eq!(hours.len(), 2); // null temp slot skipped
+        assert_eq!(hours.len(), 2); // no temperature, and a last hour with no total yet
         assert!((hours[0].precip_mm - 1.5).abs() < 1e-6); // shifted preceding-hour accumulation
+
+        // Left out means unknown, not dry, calm, or a made-up dew point
+        assert_eq!(
+            (hours[1].wind_kmh, hours[1].dew_point_c, hours[1].precip_known),
+            (None, None, false)
+        );
+        assert_eq!(hours[0].weather_code, Some(61)); // the code for the rain that falls in this hour
 
         let ens: Value = serde_json::json!({
             "hourly": {
@@ -571,6 +641,7 @@ mod tests {
         let (has_ens, members) = apply_ensemble(&mut hours, &ens);
         assert!(has_ens);
         assert_eq!(members, 5); // control + 4 perturbed
+        assert!(!hours[0].spread_estimated && hours[1].spread_estimated);
         // C7 invariant: forecast line is ALWAYS inside its own 80% and 50% bands
         assert!(hours[0].temp_p10_c <= hours[0].temp_c && hours[0].temp_c <= hours[0].temp_p90_c);
         assert!(hours[0].temp_p25_c <= hours[0].temp_c && hours[0].temp_c <= hours[0].temp_p75_c);

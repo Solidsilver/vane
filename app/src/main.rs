@@ -23,6 +23,8 @@ use weather_core::model::{
 use weather_core::time::{format_age, format_alert_window, format_hhmm, honest_time_label, now_unix};
 
 const APP_ID: &str = "mobi.wilson.Vane";
+/// When every place was last checked for alerts in the background.
+const LAST_CHECK_KV: &str = "last_alert_check";
 const FONT_FILE: &str = "SofiaSansExtraCondensed.ttf";
 
 fn main() -> glib::ExitCode {
@@ -53,7 +55,8 @@ fn main() -> glib::ExitCode {
 }
 
 /// Checks NWS Moderate/Severe/Extreme alerts for saved places + last cached GPS fix (no GPS wake!).
-/// Marks each alert seen ONLY after desktop notification delivery succeeds (C3, #6, #13).
+/// Marks each alert seen only after its notification is delivered. Places NWS does not answer for are tried
+/// twice more, since the network is often still coming up after a resume. Returns false if any stay unknown.
 fn run_alert_check() -> bool {
     let settings = Settings::load();
     if !settings.alert_notifications {
@@ -73,17 +76,36 @@ fn run_alert_check() -> bool {
     {
         places.push(gps);
     }
-    let mut all_ok = true;
-    for (place, alert) in weather_core::unseen_alerts(&places, &cache, AlertSeverity::Moderate) {
-        match notify::send_alert_notification(&place, &alert) {
-            Ok(()) => cache.mark_alert_seen(&alert.id),
-            Err(e) => {
-                eprintln!("vane notify failed for {}: {e}", alert.id);
-                all_ok = false;
+    let mut delivered = true;
+    for attempt in 1..=3 {
+        let check = weather_core::check_alerts(&places, &cache, AlertSeverity::Moderate);
+        for (place, alert) in check.unseen {
+            match notify::send_alert_notification(&place, &alert) {
+                Ok(()) => cache.mark_alert_seen(&alert),
+                Err(e) => {
+                    eprintln!("vane notify failed for {}: {e}", alert.id);
+                    delivered = false;
+                }
             }
         }
+        if check.failed.is_empty() {
+            cache.set_kv(LAST_CHECK_KV, &now_unix().to_string());
+            return delivered;
+        }
+        for (place, e) in &check.failed {
+            eprintln!("vane --check-alerts: {} (attempt {attempt}): {e}", place.name);
+        }
+        places = check.failed.into_iter().map(|(p, _)| p).collect();
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
     }
-    all_ok
+    false
+}
+
+/// The phone's own UTC offset, for times shown without a forecast to give the place's.
+fn device_utc_offset() -> i32 {
+    glib::DateTime::now_local().map_or(0, |t| t.utc_offset().as_seconds() as i32)
 }
 
 fn load_font() {
@@ -116,13 +138,21 @@ fn load_css() {
 }
 
 enum WorkerMsg {
+    /// NWS alerts and when they were checked, sent ahead of the forecast.
+    Alerts {
+        gen_id: u64,
+        alerts: Vec<Alert>,
+        at: i64,
+    },
     Fetched {
         gen_id: u64,
-        place_id: String,
+        was_gps: bool,
         result: Box<Result<WeatherBundle, String>>,
     },
     GpsFix {
-        auto_select: bool,
+        gen_id: u64,
+        /// `Ui::choice` when GPS was switched on, to select the fix unless a place was chosen since.
+        select: Option<u64>,
         result: Result<Place, String>,
     },
 }
@@ -134,7 +164,13 @@ struct Ui {
     selected: Cell<Option<usize>>,
     offline_error: RefCell<Option<String>>,
     gps_status: RefCell<Option<String>>,
+    /// Alerts for the active place while it has no forecast, and when they were checked.
+    early_alerts: RefCell<Option<(Vec<Alert>, i64)>>,
     fetch_gen: Cell<u64>,
+    gps_gen: Cell<u64>,
+    /// Counts the user's place choices.
+    choice: Cell<u64>,
+    gps_row: glib::WeakRef<adw::SwitchRow>,
     fetching: Cell<bool>,
     fixed_now: Cell<Option<i64>>,
 
@@ -145,6 +181,7 @@ struct Ui {
     meta_label: gtk::Label,
     alert_btn: gtk::Button,
     alert_label: gtk::Label,
+    alert_more: gtk::Label,
     offline_box: gtk::Box,
     offline_label: gtk::Label,
     retry_btn: gtk::Button,
@@ -237,10 +274,19 @@ impl Ui {
 
         let alert_label = gtk::Label::builder()
             .xalign(0.0)
+            .hexpand(true)
             .ellipsize(pango::EllipsizeMode::End)
             .build();
+        // Its own label, so a long headline never cuts off the count
+        let alert_more = gtk::Label::builder()
+            .css_classes(["alert-more"])
+            .visible(false)
+            .build();
+        let alert_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        alert_row.append(&alert_label);
+        alert_row.append(&alert_more);
         let alert_btn = gtk::Button::builder()
-            .child(&alert_label)
+            .child(&alert_row)
             .css_classes(["alert-pill"])
             .visible(false)
             .margin_start(14)
@@ -310,11 +356,12 @@ impl Ui {
 
         let imminent_bar = ImminentBar::new();
 
-        let scrub_slot: Rc<RefCell<Option<Rc<Ui>>>> = Rc::new(RefCell::new(None));
+        let scrub_slot: Rc<RefCell<std::rc::Weak<Ui>>> = Rc::default();
         let strip = {
             let scrub_slot = scrub_slot.clone();
             WeatherStrip::new(move |idx| {
-                if let Some(ui) = scrub_slot.borrow().as_ref() {
+                let ui = scrub_slot.borrow().upgrade();
+                if let Some(ui) = ui {
                     ui.selected.set(idx);
                     ui.render();
                 }
@@ -413,7 +460,11 @@ impl Ui {
             selected: Cell::new(None),
             offline_error: RefCell::new(None),
             gps_status: RefCell::new(None),
+            early_alerts: RefCell::new(None),
             fetch_gen: Cell::new(0),
+            gps_gen: Cell::new(0),
+            choice: Cell::new(0),
+            gps_row: glib::WeakRef::new(),
             fetching: Cell::new(false),
             fixed_now: Cell::new(None),
             hero_temp,
@@ -423,6 +474,7 @@ impl Ui {
             meta_label,
             alert_btn,
             alert_label,
+            alert_more,
             offline_box,
             offline_label,
             retry_btn,
@@ -434,25 +486,33 @@ impl Ui {
             span_group,
             tx,
         });
-        *scrub_slot.borrow_mut() = Some(ui.clone());
+        *scrub_slot.borrow_mut() = Rc::downgrade(&ui);
+
+        // The window's own handlers hold `ui` weakly. This is the one strong reference, let go when the
+        // window closes.
 
         // Wire interactive events
         {
-            let ui_cb = ui.clone();
+            let ui_cb = Rc::downgrade(&ui);
             ui.now_pill.connect_clicked(move |_| {
-                ui_cb.selected.set(None);
-                ui_cb.render();
+                with(&ui_cb, |ui| {
+                    ui.selected.set(None);
+                    ui.render();
+                })
             });
         }
         {
-            let ui_cb = ui.clone();
-            ui.retry_btn.connect_clicked(move |_| ui_cb.trigger_fetch());
+            let ui_cb = Rc::downgrade(&ui);
+            ui.retry_btn
+                .connect_clicked(move |_| with(&ui_cb, |ui| ui.trigger_fetch()));
         }
         for (lane, btn, _, _) in &ui.reading_btns {
             let lane = *lane;
-            let ui_cb = ui.clone();
+            let ui_cb = Rc::downgrade(&ui);
             btn.connect_toggled(move |b| {
-                if b.is_active() {
+                if let Some(ui_cb) = ui_cb.upgrade()
+                    && b.is_active()
+                {
                     {
                         let mut st = ui_cb.settings.borrow_mut();
                         if st.lane != lane {
@@ -465,8 +525,9 @@ impl Ui {
             });
         }
         {
-            let ui_cb = ui.clone();
+            let ui_cb = Rc::downgrade(&ui);
             ui.span_group.connect_active_notify(move |tg| {
+                let Some(ui_cb) = ui_cb.upgrade() else { return };
                 let sp = match tg.active() {
                     1 => Span::Days2,
                     2 => Span::Days10,
@@ -482,37 +543,48 @@ impl Ui {
             });
         }
         {
-            let ui_cb = ui.clone();
-            place_btn.connect_clicked(move |_| ui_cb.open_places_sheet());
+            let ui_cb = Rc::downgrade(&ui);
+            place_btn.connect_clicked(move |_| with(&ui_cb, |ui| ui.open_places_sheet()));
         }
         {
-            let ui_cb = ui.clone();
-            radar_btn.connect_clicked(move |_| {
-                ui_cb.open_map(map_draw::Layer::Radar);
-            });
+            let ui_cb = Rc::downgrade(&ui);
+            radar_btn.connect_clicked(move |_| with(&ui_cb, |ui| ui.open_map(map_draw::Layer::Radar)));
         }
         {
-            let ui_cb = ui.clone();
-            ui.alert_btn.connect_clicked(move |_| ui_cb.open_alert_sheet());
+            let ui_cb = Rc::downgrade(&ui);
+            ui.alert_btn
+                .connect_clicked(move |_| with(&ui_cb, |ui| ui.open_alert_sheet()));
         }
 
         // Theme listener
         ui.apply_theme_class();
         {
-            let ui_cb = ui.clone();
-            adw::StyleManager::default().connect_dark_notify(move |_| {
-                ui_cb.apply_theme_class();
-                ui_cb.render();
+            let ui_cb = Rc::downgrade(&ui);
+            let theme = adw::StyleManager::default().connect_dark_notify(move |_| {
+                with(&ui_cb, |ui| {
+                    ui.apply_theme_class();
+                    ui.render();
+                })
+            });
+            let held = RefCell::new(Some((ui.clone(), theme)));
+            // Not `destroy`, which GTK only sends once `ui` has already let go of the window
+            window.connect_close_request(move |_| {
+                if let Some((_ui, theme)) = held.take() {
+                    adw::StyleManager::default().disconnect(theme);
+                }
+                glib::Propagation::Proceed
             });
         }
 
         // Auto-refresh on window focus if data is > 10 minutes old (C5)
         {
-            let ui_cb = ui.clone();
+            let ui_cb = Rc::downgrade(&ui);
             window.connect_is_active_notify(move |win| {
-                if win.is_active() && ui_cb.fixed_now.get().is_none() {
-                    ui_cb.maybe_refresh_if_aging(600);
-                }
+                with(&ui_cb, |ui| {
+                    if win.is_active() && ui.fixed_now.get().is_none() {
+                        ui.maybe_refresh_if_aging(600);
+                    }
+                })
             });
         }
 
@@ -533,64 +605,52 @@ impl Ui {
             });
         }
 
-        // Receive worker results (generation-checked so switching places never races — C4)
+        // Receive worker results. Each is checked against the newest request of its kind, so a slow answer
+        // never replaces a later choice. Ends when `ui` and the last worker drop their senders.
         {
-            let ui_cb = ui.clone();
+            let ui_cb = Rc::downgrade(&ui);
             glib::spawn_future_local(async move {
                 while let Ok(msg) = rx.recv().await {
+                    let Some(ui) = ui_cb.upgrade() else { break };
                     match msg {
-                        WorkerMsg::Fetched {
-                            gen_id,
-                            place_id,
-                            result,
-                        } => {
-                            if gen_id != ui_cb.fetch_gen.get()
-                                || place_id != ui_cb.settings.borrow().active_place().id
-                            {
-                                continue;
-                            }
-                            ui_cb.fetching.set(false);
-                            ui_cb.retry_btn.set_sensitive(true);
-                            ui_cb.retry_btn.set_label("Retry");
-                            match *result {
-                                Ok(bundle) => {
-                                    *ui_cb.offline_error.borrow_mut() = None;
-                                    *ui_cb.bundle.borrow_mut() = Some(Rc::new(bundle));
-                                    ui_cb.selected.set(None);
-                                    ui_cb.render();
-                                }
-                                Err(err) => {
-                                    *ui_cb.offline_error.borrow_mut() = Some(err);
-                                    ui_cb.render();
-                                }
+                        WorkerMsg::Alerts { gen_id, alerts, at } => {
+                            if gen_id == ui.fetch_gen.get() {
+                                ui.accept_alerts(alerts, at);
                             }
                         }
-                        WorkerMsg::GpsFix { auto_select, result } => match result {
-                            Ok(place) => {
-                                *ui_cb.gps_status.borrow_mut() = None;
-                                let should_load = {
-                                    let mut st = ui_cb.settings.borrow_mut();
-                                    if !st.use_gps {
-                                        false
-                                    } else {
-                                        st.upsert_place(place.clone());
-                                        // Only switch active city if user explicitly turned GPS on or already selected GPS (#12)
-                                        let switch = auto_select || st.active_place_id == place.id;
-                                        if switch {
-                                            st.active_place_id = place.id.clone();
-                                        }
-                                        st.save();
-                                        switch
-                                    }
-                                };
-                                if should_load {
-                                    ui_cb.load_cached_then_fetch();
+                        WorkerMsg::Fetched {
+                            gen_id,
+                            was_gps,
+                            result,
+                        } => {
+                            // The worker stored its result, perhaps after GPS was turned off
+                            if was_gps
+                                && !ui.settings.borrow().use_gps
+                                && let Ok(cache) = Cache::open_default()
+                            {
+                                cache.delete_gps_data();
+                            }
+                            if gen_id != ui.fetch_gen.get() {
+                                continue;
+                            }
+                            ui.fetching.set(false);
+                            ui.retry_btn.set_sensitive(true);
+                            ui.retry_btn.set_label("Retry");
+                            match *result {
+                                Ok(bundle) => {
+                                    *ui.offline_error.borrow_mut() = None;
+                                    *ui.bundle.borrow_mut() = Some(Rc::new(bundle));
+                                    ui.selected.set(None);
                                 }
+                                Err(err) => *ui.offline_error.borrow_mut() = Some(err),
                             }
-                            Err(e) => {
-                                *ui_cb.gps_status.borrow_mut() = Some(e);
-                            }
-                        },
+                            ui.render();
+                        }
+                        WorkerMsg::GpsFix {
+                            gen_id,
+                            select,
+                            result,
+                        } => ui.on_gps_fix(gen_id, select, result),
                     }
                 }
             });
@@ -604,6 +664,36 @@ impl Ui {
                 *ui.offline_error.borrow_mut() = Some("No internet connection".into());
             }
             *ui.bundle.borrow_mut() = Some(Rc::new(b));
+            #[cfg(feature = "look")]
+            if scene_name == "uncached" {
+                // Show Spokane, then switch offline to a city never loaded, with only its alerts arriving
+                ui.render();
+                let alerts = ui.bundle.take().map(|b| b.alerts.clone()).unwrap_or_default();
+                let missoula = Place {
+                    id: "missoula".into(),
+                    name: "Missoula".into(),
+                    region: "MT".into(),
+                    lat: 46.87,
+                    lon: -113.99,
+                    ..Place::spokane()
+                };
+                {
+                    let mut st = ui.settings.borrow_mut();
+                    st.active_place_id = missoula.id.clone();
+                    st.upsert_place(missoula);
+                }
+                *ui.early_alerts.borrow_mut() = Some((alerts, ui.effective_now()));
+                *ui.offline_error.borrow_mut() = Some("No internet connection".into());
+            }
+            #[cfg(feature = "look")]
+            if std::env::var_os("WEATHER_LOOK_CLOSE").is_some() {
+                let w = window.downgrade();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(700), move || {
+                    if let Some(w) = w.upgrade() {
+                        w.close();
+                    }
+                });
+            }
             if let Ok(scrub_s) = std::env::var("WEATHER_LOOK_SCRUB")
                 && let Ok(idx) = scrub_s.parse::<usize>()
             {
@@ -627,7 +717,7 @@ impl Ui {
         } else {
             ui.load_cached_then_fetch();
             if ui.settings.borrow().use_gps {
-                ui.trigger_gps(false);
+                ui.trigger_gps(None);
             }
         }
 
@@ -671,14 +761,13 @@ impl Ui {
         let place = self.settings.borrow().active_place();
         *self.offline_error.borrow_mut() = None;
         self.selected.set(None);
-        if let Ok(cache) = Cache::open_default()
-            && let Ok(Some(cached)) = cache.get_bundle(&place.id)
-        {
-            *self.bundle.borrow_mut() = Some(Rc::new(cached));
-        } else {
-            // Clear old city's bundle so switching places never leaves the wrong city on screen (C4)
-            *self.bundle.borrow_mut() = None;
-        }
+        // Replaces the old city's weather even when there is nothing for the new one
+        let cache = Cache::open_default().ok();
+        let cached = cache
+            .as_ref()
+            .and_then(|c| c.get_bundle_for(&place).ok().flatten());
+        *self.early_alerts.borrow_mut() = cache.as_ref().and_then(|c| c.get_place_alerts(&place));
+        *self.bundle.borrow_mut() = cached.map(Rc::new);
         self.render();
         self.trigger_fetch();
     }
@@ -691,26 +780,39 @@ impl Ui {
         self.retry_btn.set_label("…");
 
         let place = self.settings.borrow().active_place();
-        let place_id = place.id.clone();
+        let was_gps = place.is_gps;
         let tx = self.tx.clone();
         self.place_sub.set_label("Updating…");
 
         std::thread::spawn(move || {
             let cache = Cache::open_default().ok();
-            let res = weather_core::fetch_weather(&place, cache.as_ref());
+            let res = weather_core::fetch_weather(&place, cache.as_ref(), |alerts, at| {
+                let _ = tx.send_blocking(WorkerMsg::Alerts {
+                    gen_id,
+                    alerts: alerts.to_vec(),
+                    at,
+                });
+            });
             let _ = tx.send_blocking(WorkerMsg::Fetched {
                 gen_id,
-                place_id,
+                was_gps,
                 result: Box::new(res),
             });
         });
     }
 
-    fn trigger_gps(&self, auto_select: bool) {
+    /// Asks for a location, replacing any request still under way.
+    fn trigger_gps(&self, select: Option<u64>) {
+        let gen_id = self.gps_gen.get().wrapping_add(1);
+        self.gps_gen.set(gen_id);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = location::fetch_gps_place();
-            let _ = tx.send_blocking(WorkerMsg::GpsFix { auto_select, result });
+            let _ = tx.send_blocking(WorkerMsg::GpsFix {
+                gen_id,
+                select,
+                result,
+            });
         });
     }
 
@@ -723,7 +825,17 @@ impl Ui {
         let Some(bundle) = bundle_opt else {
             self.place_name.set_label(&st.active_place().name);
             self.hero_temp.set_label("—");
-            self.alert_btn.set_visible(false);
+            self.hero_temp.remove_css_class("range");
+            self.time_label.set_label("Now");
+            self.now_pill.set_visible(false);
+            self.strip.clear();
+            for (lane, btn, title, val) in &self.reading_btns {
+                title.set_label(lane.short_title(st.units));
+                btn.set_active(*lane == st.lane);
+                val.set_label("—");
+                val.remove_css_class("aqi-warn");
+            }
+            self.show_alert_pill(&self.current_alerts(now));
             self.imminent_bar.update(None, dark);
             if let Some(err) = self.offline_error.borrow().as_ref() {
                 self.summary_label.set_label("Could not load forecast");
@@ -759,8 +871,11 @@ impl Ui {
             {
                 (obs.temp_c, obs.temp_c - 0.3, obs.temp_c + 0.3, false)
             } else {
-                let (lo, hi) = slot.temp_band_c(st.band);
-                (slot.temp_c, lo, hi, stale)
+                let (t, lo, hi) = bundle.temp_at(now, st.band).unwrap_or_else(|| {
+                    let (lo, hi) = slot.temp_band_c(st.band);
+                    (slot.temp_c, lo, hi)
+                });
+                (t, lo, hi, stale)
             }
         } else {
             let (lo, hi) = slot.temp_band_c(st.band);
@@ -804,16 +919,18 @@ impl Ui {
                 )
             } else {
                 format!(
-                    "{}, feels {:.0}°  Dew point {:.0}°",
+                    "{}, feels {}  Dew point {}",
                     slot.condition_word(),
-                    st.units.temp(slot.feels_c),
-                    st.units.temp(slot.dew_point_c)
+                    degrees(slot.feels_c, st.units),
+                    degrees(slot.dew_point_c, st.units)
                 )
             };
             self.meta_label.set_label(&meta);
         } else {
             let cond = slot.condition_word();
-            let p_str = if slot.precip_mm >= 0.05 {
+            let p_str = if !slot.precip_known {
+                ", precipitation not reported".into()
+            } else if slot.precip_mm >= 0.05 {
                 format!(
                     ", {} {}",
                     st.units.format_precip_rate(slot.precip_mm),
@@ -831,28 +948,16 @@ impl Ui {
             self.summary_label.set_label(&format!("{cond}{p_str}"));
             let (b_lo, b_hi) = slot.temp_band_c(st.band);
             self.meta_label.set_label(&format!(
-                "Feels {:.0}°  Range {:.0}–{:.0}°  Dew {:.0}°",
-                st.units.temp(slot.feels_c),
+                "Feels {}  {} {:.0}–{:.0}°  Dew {}",
+                degrees(slot.feels_c, st.units),
+                if slot.spread_estimated { "About" } else { "Range" },
                 st.units.temp(b_lo),
                 st.units.temp(b_hi),
-                st.units.temp(slot.dew_point_c)
+                degrees(slot.dew_point_c, st.units)
             ));
         }
 
-        // Unexpired alerts only, sorted by active-now / severity / onset, with "+N more" (C6)
-        let valid_alerts = bundle.valid_alerts(now);
-        if let Some(primary) = valid_alerts.first() {
-            let extra = valid_alerts.len().saturating_sub(1);
-            let pill_text = if extra > 0 {
-                format!("{} (+{extra} more)", primary.headline)
-            } else {
-                primary.headline.clone()
-            };
-            self.alert_label.set_label(&pill_text);
-            self.alert_btn.set_visible(true);
-        } else {
-            self.alert_btn.set_visible(false);
-        }
+        self.show_alert_pill(&self.current_alerts(now));
 
         // Honest status / offline / alerts-unavailable bar (C1)
         if let Some(err) = self.offline_error.borrow().as_ref() {
@@ -885,12 +990,13 @@ impl Ui {
             }
             val.remove_css_class("aqi-warn");
             match lane {
+                Lane::Precip if !slot.precip_known => val.set_label("—"),
                 Lane::Precip => val.set_label(&st.units.format_precip_rate(slot.precip_mm)),
-                Lane::Wind => val.set_label(&format!(
-                    "{} {:.0}",
-                    slot.wind_cardinal(),
-                    st.units.wind(slot.wind_kmh)
-                )),
+                Lane::Wind => match (slot.wind_cardinal(), slot.wind_kmh) {
+                    (Some(from), Some(w)) => val.set_label(&format!("{from} {:.0}", st.units.wind(w))),
+                    (None, Some(w)) => val.set_label(&format!("{:.0}", st.units.wind(w))),
+                    (_, None) => val.set_label("—"),
+                },
                 Lane::Aqi => match slot.aqi_us {
                     Some(aqi) => {
                         val.set_label(&aqi.to_string());
@@ -945,13 +1051,109 @@ impl Ui {
         });
     }
 
+    /// Unexpired alerts for the active place, most pressing first, with or without a forecast.
+    fn current_alerts(&self, now: i64) -> Vec<Alert> {
+        if let Some(b) = self.bundle.borrow().as_ref() {
+            return b.valid_alerts(now).into_iter().cloned().collect();
+        }
+        let early = self.early_alerts.borrow();
+        let mut list: Vec<Alert> = early
+            .iter()
+            .flat_map(|(l, _)| l)
+            .filter(|a| !a.is_expired(now))
+            .cloned()
+            .collect();
+        list.sort_by_key(|a| (!a.is_active_at(now), std::cmp::Reverse(a.severity), a.onset));
+        list
+    }
+
+    fn show_alert_pill(&self, alerts: &[Alert]) {
+        self.alert_btn.set_visible(!alerts.is_empty());
+        if let Some(first) = alerts.first() {
+            self.alert_label.set_label(&first.headline);
+            self.alert_more.set_label(&format!("+{} more", alerts.len() - 1));
+            self.alert_more.set_visible(alerts.len() > 1);
+        }
+    }
+
+    /// Takes alerts that arrived ahead of, or without, their forecast.
+    fn accept_alerts(&self, alerts: Vec<Alert>, at: i64) {
+        let updated = self.bundle.borrow().as_ref().map(|b| {
+            let mut b = (**b).clone();
+            b.set_alerts(alerts.clone(), at);
+            Rc::new(b)
+        });
+        if updated.is_some() {
+            *self.bundle.borrow_mut() = updated;
+        }
+        *self.early_alerts.borrow_mut() = Some((alerts, at));
+        self.render();
+    }
+
+    fn gps_subtitle(&self) -> String {
+        match self.gps_status.borrow().as_ref() {
+            Some(e) => format!("Neighborhood accuracy (rounded) — {e}"),
+            None => "Neighborhood accuracy (rounded to ~1 km)".into(),
+        }
+    }
+
+    fn on_gps_fix(&self, gen_id: u64, select: Option<u64>, result: Result<Place, String>) {
+        // Turning GPS off, or asking again, makes an older answer void
+        if gen_id != self.gps_gen.get() || !self.settings.borrow().use_gps {
+            return;
+        }
+        let place = match result {
+            Ok(p) => p,
+            Err(e) => {
+                *self.gps_status.borrow_mut() = Some(e);
+                self.update_gps_row();
+                return;
+            }
+        };
+        *self.gps_status.borrow_mut() = None;
+        self.update_gps_row();
+        if let Ok(cache) = Cache::open_default() {
+            location::save_cached_gps(&cache, &place);
+        }
+        let show = {
+            let mut st = self.settings.borrow_mut();
+            let show = select == Some(self.choice.get()) || st.active_place_id == place.id;
+            if show {
+                st.active_place_id = place.id.clone();
+            }
+            st.upsert_place(place);
+            st.save();
+            show
+        };
+        if show {
+            self.load_cached_then_fetch();
+        }
+    }
+
+    fn update_gps_row(&self) {
+        if let Some(row) = self.gps_row.upgrade() {
+            row.set_subtitle(&self.gps_subtitle());
+        }
+    }
+
+    /// Makes `id` the shown place, as the user's own choice.
+    fn choose_place(&self, id: &str) {
+        self.choice.set(self.choice.get().wrapping_add(1));
+        {
+            let mut st = self.settings.borrow_mut();
+            st.active_place_id = id.to_string();
+            st.save();
+        }
+        self.load_cached_then_fetch();
+    }
+
     fn open_map(&self, layer: map_draw::Layer) {
         let offset = self
             .bundle
             .borrow()
             .as_ref()
             .map(|b| b.utc_offset_sec)
-            .unwrap_or(-8 * 3600);
+            .unwrap_or_else(device_utc_offset);
         let window = self.window.downgrade();
         let fixed_now = self.fixed_now.get();
         // A look build can also show the map with live data, for checking the real services
@@ -975,14 +1177,21 @@ impl Ui {
     }
 
     fn open_alert_sheet(&self) {
-        let borrow = self.bundle.borrow();
-        let Some(bundle) = borrow.as_ref() else { return };
-        let now = self.effective_now();
-        let alerts: Vec<Alert> = bundle.valid_alerts(now).into_iter().cloned().collect();
+        let alerts = self.current_alerts(self.effective_now());
         if alerts.is_empty() {
             return;
         }
-        present_alerts_dialog(&self.window, &alerts, bundle.utc_offset_sec);
+        let offset = self.bundle.borrow().as_ref().map(|b| b.utc_offset_sec);
+        present_alerts_dialog(&self.window, &alerts, offset.unwrap_or_else(device_utc_offset));
+    }
+
+    /// How long ago every place was checked in the background, if ever.
+    fn last_alert_check(&self) -> Option<String> {
+        if self.fixed_now.get().is_some() {
+            return None;
+        }
+        let at = Cache::open_default().ok()?.get_kv(LAST_CHECK_KV)?.parse().ok()?;
+        Some(format_age(at, now_unix()))
     }
 
     fn open_places_sheet(self: &Rc<Self>) {
@@ -1018,17 +1227,12 @@ impl Ui {
 
         let places_group = adw::PreferencesGroup::builder().title("Places").build();
 
-        let gps_subtitle = self
-            .gps_status
-            .borrow()
-            .as_ref()
-            .map(|e| format!("Neighborhood accuracy (rounded) — {e}"))
-            .unwrap_or_else(|| "Neighborhood accuracy (rounded to ~1 km)".into());
         let gps_row = adw::SwitchRow::builder()
             .title("Current location (GPS)")
-            .subtitle(gps_subtitle)
+            .subtitle(self.gps_subtitle())
             .active(self.settings.borrow().use_gps)
             .build();
+        self.gps_row.set(Some(&gps_row));
         {
             let ui = self.clone();
             gps_row.connect_active_notify(move |row| {
@@ -1044,8 +1248,15 @@ impl Ui {
                     !active && was_gps
                 };
                 if active {
-                    ui.trigger_gps(true);
-                } else if switched_away {
+                    ui.trigger_gps(Some(ui.choice.get()));
+                    return;
+                }
+                // Voids a request still under way
+                ui.gps_gen.set(ui.gps_gen.get().wrapping_add(1));
+                if let Ok(cache) = Cache::open_default() {
+                    cache.delete_gps_data();
+                }
+                if switched_away {
                     ui.load_cached_then_fetch();
                 }
             });
@@ -1093,15 +1304,10 @@ impl Ui {
             let ui = self.clone();
             let dlg_weak = dialog.downgrade();
             row.connect_activated(move |_| {
-                {
-                    let mut st = ui.settings.borrow_mut();
-                    st.active_place_id = pid.clone();
-                    st.save();
-                }
                 if let Some(d) = dlg_weak.upgrade() {
                     d.close();
                 }
-                ui.load_cached_then_fetch();
+                ui.choose_place(&pid);
             });
             places_group.add(&row);
         }
@@ -1120,14 +1326,21 @@ impl Ui {
             .visible(false)
             .build();
 
-        let (stx, srx) = async_channel::unbounded::<Result<Vec<Place>, String>>();
+        let (stx, srx) = async_channel::unbounded::<(u64, Result<Vec<Place>, String>)>();
+        // Counts searches, so a slow answer never replaces a newer one
+        let search_gen = Rc::new(Cell::new(0u64));
         {
             let results_weak = results_list.downgrade();
             let status_weak = search_status.downgrade();
-            let ui = self.clone();
+            let ui = Rc::downgrade(self);
             let dlg_weak = dialog.downgrade();
+            let search_gen = search_gen.clone();
             glib::spawn_future_local(async move {
-                while let Ok(res) = srx.recv().await {
+                while let Ok((gen_id, res)) = srx.recv().await {
+                    if gen_id != search_gen.get() {
+                        continue;
+                    }
+                    let Some(ui) = ui.upgrade() else { break };
                     let Some(list) = results_weak.upgrade() else { break };
                     while let Some(child) = list.first_child() {
                         list.remove(&child);
@@ -1153,16 +1366,11 @@ impl Ui {
                                 let ui = ui.clone();
                                 let dlg_weak = dlg_weak.clone();
                                 row.connect_activated(move |_| {
-                                    {
-                                        let mut st = ui.settings.borrow_mut();
-                                        st.active_place_id = place.id.clone();
-                                        st.upsert_place(place.clone());
-                                        st.save();
-                                    }
+                                    ui.settings.borrow_mut().upsert_place(place.clone());
                                     if let Some(d) = dlg_weak.upgrade() {
                                         d.close();
                                     }
-                                    ui.load_cached_then_fetch();
+                                    ui.choose_place(&place.id);
                                 });
                                 list.append(&row);
                             }
@@ -1191,10 +1399,12 @@ impl Ui {
                     s.set_label("Searching…");
                     s.set_visible(true);
                 }
+                let gen_id = search_gen.get().wrapping_add(1);
+                search_gen.set(gen_id);
                 let stx = stx.clone();
                 std::thread::spawn(move || {
                     let res = weather_core::open_meteo::search_places(&q);
-                    let _ = stx.send_blocking(res);
+                    let _ = stx.send_blocking((gen_id, res));
                 });
             });
         }
@@ -1254,7 +1464,10 @@ impl Ui {
 
         let notif_row = adw::SwitchRow::builder()
             .title("Moderate and severe alerts")
-            .subtitle("Checked every 15 min; best-effort during suspend, catches up on wake")
+            .subtitle(match self.last_alert_check() {
+                Some(age) => format!("Checked every 15 min, and on wake. Last checked {age}"),
+                None => "Checked every 15 min, and on wake".into(),
+            })
             .active(st_snap.alert_notifications)
             .build();
         {
@@ -1302,6 +1515,28 @@ impl Ui {
         toolbar.set_content(Some(&scroll));
         dialog.set_child(Some(&toolbar));
         dialog.present(Some(&self.window));
+    }
+}
+
+/// Runs `f` with the window's state if the window is still open.
+fn with(weak: &std::rc::Weak<Ui>, f: impl FnOnce(&Rc<Ui>)) {
+    if let Some(ui) = weak.upgrade() {
+        f(&ui);
+    }
+}
+
+/// A temperature reading, or a dash when the provider left it out.
+fn degrees(celsius: Option<f64>, units: Units) -> String {
+    celsius.map_or("—".into(), |c| format!("{:.0}°", units.temp(c)))
+}
+
+/// Proves that closing the window frees it.
+#[cfg(feature = "look")]
+impl Drop for Ui {
+    fn drop(&mut self) {
+        if std::env::var_os("WEATHER_LOOK_CLOSE").is_some() {
+            println!("window freed");
+        }
     }
 }
 

@@ -138,6 +138,14 @@ impl<T> Feed<T> {
         self.asked.is_none_or(|t| t.elapsed().as_secs() >= wait)
     }
 
+    /// Drops a value for another region, so its imagery is never shown under this region's name, and
+    /// makes the feed due at once.
+    fn keep_if(&mut self, right: impl Fn(&T) -> bool) {
+        if self.value.as_ref().is_some_and(|v| !right(v)) {
+            *self = Self::default();
+        }
+    }
+
     fn set(&mut self, value: T, error: Option<String>) {
         self.value = Some(value);
         self.error = error;
@@ -147,6 +155,8 @@ impl<T> Feed<T> {
 struct Overlay {
     texture: gdk::MemoryTexture,
     view: Viewport,
+    /// When the next drawn alert expires, so its outline goes even if the map stays still.
+    until: Option<i64>,
 }
 
 struct Widgets {
@@ -1155,14 +1165,16 @@ impl MapView {
         let goes = self.goes();
 
         if layer == Layer::Radar && sector.bounds().intersects(&v.bounds()) {
-            let r = self.radar.borrow();
-            if r.due(60) || r.value.as_ref().is_some_and(|(s, _)| *s != sector) {
+            let mut r = self.radar.borrow_mut();
+            r.keep_if(|(s, _)| *s == sector);
+            if r.due(60) {
                 want.push(Job::RadarTime(sector));
             }
         }
         if layer == Layer::Satellite {
-            let s = self.satellite.borrow();
-            if s.due(60) || s.value.as_ref().is_some_and(|(g, _)| *g != goes) {
+            let mut s = self.satellite.borrow_mut();
+            s.keep_if(|(g, _)| *g == goes);
+            if s.due(60) {
                 want.push(Job::SatelliteTime(goes));
             }
         }
@@ -1268,6 +1280,9 @@ impl MapView {
                 );
                 self.evict();
             }
+            // An answer for a region the map has since left
+            Ok(Done::RadarTime(sector, _)) if sector != self.sector() => {}
+            Ok(Done::SatelliteTime(goes, _)) if goes != self.goes() => {}
             Ok(Done::RadarTime(sector, latest)) => {
                 let error = latest.error.clone();
                 // Someone looking at a past frame keeps that moment as newer ones arrive
@@ -1710,7 +1725,7 @@ impl MapView {
             } else {
                 o.view == *v
             };
-            same_size && near && !self.overlay_dirty.get()
+            same_size && near && !self.overlay_dirty.get() && o.until.is_none_or(|t| self.now() <= t)
         });
         if !fresh {
             let (alerts, smoke, wind) = (self.alerts.borrow(), self.smoke.borrow(), self.wind.borrow());
@@ -1731,6 +1746,7 @@ impl MapView {
                 settled: !self.moving.get(),
                 covered: self.covered(),
             };
+            let until = scene.alerts.and_then(|a| a.next_expiry(scene.now));
             let scale = f64::from(self.ui.canvas.scale_factor());
             let painted = draw::paint_pixels(big.w, big.h, scale, |cr| draw::overlay(cr, &scene));
             if let Some((data, w, h, stride)) = painted {
@@ -1744,6 +1760,7 @@ impl MapView {
                         values: None,
                     }),
                     view: *v,
+                    until,
                 }));
             }
         }

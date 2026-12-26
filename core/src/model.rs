@@ -1,4 +1,4 @@
-//! Domain model and honest-reading helpers for Linux Weather.
+//! Domain model and honest-reading helpers for Vane.
 use crate::time::{format_hhmm, local_day_index, weekday_short};
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,24 @@ impl Place {
         } else {
             format!("{}, {}", self.name, self.region)
         }
+    }
+
+    /// Cache key. Every GPS fix shares one id, so its rounded coordinates are part of the key and one
+    /// town's weather is never read back for another.
+    pub fn cache_key(&self) -> String {
+        if self.is_gps {
+            format!("gps:{:.2},{:.2}", self.lat, self.lon)
+        } else {
+            self.id.clone()
+        }
+    }
+
+    /// Distance in km, good to about 1% at regional distances.
+    pub fn distance_km(&self, other: &Place) -> f64 {
+        let dlat = (self.lat - other.lat).to_radians();
+        let dlon = (self.lon - other.lon).to_radians();
+        let mid = ((self.lat + other.lat) * 0.5).to_radians();
+        6371.0 * (dlon * mid.cos()).hypot(dlat)
     }
 
     /// Rough US + territory bounds (CONUS, Alaska, Hawaii, PR/USVI, Guam/CNMI).
@@ -222,24 +240,31 @@ pub struct HourSlot {
     pub temp_p25_c: f64,
     pub temp_p75_c: f64,
     pub temp_p90_c: f64,
-    pub feels_c: f64,
-    pub dew_point_c: f64,
+    /// This and the other `Option` readings are `None` when the provider left them out.
+    pub feels_c: Option<f64>,
+    pub dew_point_c: Option<f64>,
+    /// Total from `ts` to one hour later. Zero with `precip_known` unset when the provider left it out.
     pub precip_mm: f64,
+    #[serde(default = "default_true")]
+    pub precip_known: bool,
     pub precip_p90_mm: f64,
     pub precip_prob: u8,
     pub snow_cm: f64,
     #[serde(default)]
     pub precip_kind: PrecipKind,
-    pub wind_kmh: f64,
-    pub gust_kmh: f64,
-    pub wind_deg: u16,
+    pub wind_kmh: Option<f64>,
+    pub gust_kmh: Option<f64>,
+    pub wind_deg: Option<u16>,
     pub cloud_pct: u8,
     pub is_day: bool,
-    pub weather_code: u8,
+    pub weather_code: Option<u8>,
     pub pressure_hpa: Option<f64>,
     pub uv_index: Option<f64>,
     pub aqi_us: Option<u16>,
     pub pm25: Option<f64>,
+    /// The temperature band is a guess from lead time, not measured from ensemble runs.
+    #[serde(default)]
+    pub spread_estimated: bool,
 }
 
 impl HourSlot {
@@ -251,11 +276,14 @@ impl HourSlot {
     }
 
     pub fn condition_word(&self) -> &'static str {
-        wmo_word(self.weather_code, self.precip_kind)
+        match self.weather_code {
+            Some(code) => wmo_word(code, self.precip_kind),
+            None => "Sky not reported",
+        }
     }
 
-    pub fn wind_cardinal(&self) -> &'static str {
-        deg_to_cardinal(self.wind_deg)
+    pub fn wind_cardinal(&self) -> Option<&'static str> {
+        self.wind_deg.map(deg_to_cardinal)
     }
 }
 
@@ -300,11 +328,19 @@ pub struct Alert {
 }
 
 impl Alert {
+    /// What a person would act on. An `Update` with the same fingerprint and no higher severity is a
+    /// repeat. Times and area are left out because NWS revises them in most routine updates.
+    pub fn fingerprint(&self) -> String {
+        format!("{}|{}", self.event, self.instruction.as_deref().unwrap_or(""))
+    }
+
+    /// The last second this alert is shown.
+    pub fn last_valid(&self) -> i64 {
+        self.ends.unwrap_or(self.message_expires)
+    }
+
     pub fn is_expired(&self, now_ts: i64) -> bool {
-        match self.ends {
-            Some(e) => now_ts > e,
-            None => now_ts > self.message_expires,
-        }
+        now_ts > self.last_valid()
     }
 
     pub fn is_active_at(&self, ts: i64) -> bool {
@@ -346,6 +382,13 @@ fn default_true() -> bool {
 }
 
 impl WeatherBundle {
+    /// Replaces the alerts after a successful check at `checked_at`.
+    pub fn set_alerts(&mut self, alerts: Vec<Alert>, checked_at: i64) {
+        self.alerts = alerts;
+        self.alerts_checked_at = Some(checked_at);
+        self.alerts_ok = true;
+    }
+
     pub fn is_stale(&self, now_ts: i64) -> bool {
         now_ts - self.fetched_at > 3600
     }
@@ -355,6 +398,7 @@ impl WeatherBundle {
         self.hours.last().is_none_or(|last| last.ts + 3600 < now_ts)
     }
 
+    /// Starts at the hour containing `now_ts`, because each slot's precipitation covers that whole hour.
     pub fn slice_for_span(&self, now_ts: i64, span: Span) -> &[HourSlot] {
         if self.hours.is_empty() {
             return &[];
@@ -362,10 +406,24 @@ impl WeatherBundle {
         let start = self
             .hours
             .iter()
-            .position(|h| h.ts + 1800 >= now_ts)
+            .position(|h| h.ts + 3600 > now_ts)
             .unwrap_or(self.hours.len().saturating_sub(1));
         let end = (start + span.hours() + 1).min(self.hours.len());
         &self.hours[start..end]
+    }
+
+    /// Forecast temperature and band at `now_ts`, between the hours on either side of it.
+    pub fn temp_at(&self, now_ts: i64, band: BandWidth) -> Option<(f64, f64, f64)> {
+        let i = self.hours.iter().position(|h| h.ts + 3600 > now_ts)?;
+        let a = &self.hours[i];
+        let (lo, hi) = a.temp_band_c(band);
+        let Some(b) = self.hours.get(i + 1).filter(|b| b.ts == a.ts + 3600) else {
+            return Some((a.temp_c, lo, hi));
+        };
+        let f = ((now_ts - a.ts) as f64 / 3600.0).clamp(0.0, 1.0);
+        let mix = |x: f64, y: f64| x + (y - x) * f;
+        let (b_lo, b_hi) = b.temp_band_c(band);
+        Some((mix(a.temp_c, b.temp_c), mix(lo, b_lo), mix(hi, b_hi)))
     }
 
     /// Next 90 minutes of upcoming 15-minute precip slots. Suppressed when stale.
@@ -401,10 +459,11 @@ impl WeatherBundle {
         list
     }
 
+    /// Unexpired alerts in force at any time in the hour starting at `ts`.
     pub fn active_alerts_at(&self, ts: i64, now_ts: i64) -> Vec<&Alert> {
         self.alerts
             .iter()
-            .filter(|a| !a.is_expired(now_ts) && a.is_active_at(ts))
+            .filter(|a| !a.is_expired(now_ts) && a.is_active_at(ts.max(a.onset.min(ts + 3599))))
             .collect()
     }
 
@@ -436,11 +495,11 @@ impl WeatherBundle {
             }
         }
 
-        // 2. Elevated wildfire smoke (AQI >= 100)
+        // 2. Poor air (AQI >= 100). The index alone does not say whether smoke is the cause.
         if let Some(aqi) = slice[0].aqi_us
             && aqi >= 100
         {
-            return format!("Smoke haze, AQI {aqi} ({})", aqi_category(aqi));
+            return format!("Poor air, AQI {aqi} ({})", aqi_category(aqi));
         }
 
         // 3. Hourly precipitation in next 24h (honoring Freezing / Snow / Rain)
@@ -493,6 +552,9 @@ impl WeatherBundle {
             }
         }
 
+        if slice.iter().take(24).any(|h| !h.precip_known) {
+            return "Precipitation not reported".into();
+        }
         let hi = slice
             .iter()
             .take(24)
@@ -574,7 +636,9 @@ pub fn classify_precip_kind(
         return PrecipKind::None;
     }
     if snow_cm > 0.01 || matches!(code, 71 | 73 | 75 | 77 | 85 | 86) {
-        return if temp_c > 1.8 && precip_mm > snow_cm * 1.5 {
+        // Open-Meteo counts 0.7 cm of snow per mm of water. What snow does not account for fell as rain.
+        let rain_mm = precip_mm - snow_cm / 0.7;
+        return if temp_c > 0.5 && rain_mm > 0.3 * precip_mm {
             PrecipKind::Mixed
         } else {
             PrecipKind::Snow
@@ -633,6 +697,53 @@ mod tests {
         let us = Units { metric: false };
         assert_eq!(format_honest_temp(0.0, -0.5, 0.5, us, false), "32°");
         assert_eq!(format_honest_temp(0.0, -3.0, 2.0, us, false), "27–36°");
+    }
+
+    #[test]
+    fn gps_fixes_in_different_towns_have_different_keys() {
+        let here = Place {
+            id: "gps-current".into(),
+            is_gps: true,
+            ..Place::spokane()
+        };
+        let seattle = Place {
+            lat: 47.61,
+            lon: -122.33,
+            ..here.clone()
+        };
+        assert_ne!(here.cache_key(), seattle.cache_key());
+        assert!((350.0..380.0).contains(&here.distance_km(&seattle)));
+    }
+
+    #[test]
+    fn current_hour_lasts_the_whole_hour() {
+        let b = crate::sample::spokane_snow();
+        let h0 = b.hours[0].ts;
+        let first = |now| b.slice_for_span(now, Span::Hours12)[0].ts;
+        assert_eq!(first(h0 + 31 * 60), h0);
+        assert_eq!(first(h0 + 3599), h0);
+        assert_eq!(first(h0 + 3600), b.hours[1].ts);
+        // Temperature still moves within the hour
+        let (t, lo, hi) = b.temp_at(h0 + 1800, BandWidth::Wide80).unwrap();
+        assert!((t - (b.hours[0].temp_c + b.hours[1].temp_c) / 2.0).abs() < 1e-9 && lo <= t && t <= hi);
+    }
+
+    #[test]
+    fn an_alert_marks_every_hour_it_touches() {
+        let mut b = crate::sample::spokane_snow();
+        let h0 = b.hours[0].ts;
+        b.alerts.truncate(1);
+        b.alerts[0].onset = h0 + 1200;
+        b.alerts[0].ends = Some(h0 + 4000);
+        let on = |ts| !b.active_alerts_at(ts, h0 + 1300).is_empty();
+        assert!(!on(h0 - 3600) && on(h0) && on(h0 + 3600) && !on(h0 + 7200));
+    }
+
+    #[test]
+    fn wet_snow_with_rain_is_mixed() {
+        // 0.7 cm of snow is 1 mm of water
+        assert_eq!(classify_precip_kind(61, 1.5, 0.7, 3.0, 3.0), PrecipKind::Mixed);
+        assert_eq!(classify_precip_kind(73, 1.0, 1.4, 2.0, 2.0), PrecipKind::Snow);
     }
 
     #[test]

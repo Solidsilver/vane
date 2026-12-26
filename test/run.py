@@ -1,4 +1,4 @@
-"""Runs linux-weather inside headless phoc across Spokane scenarios (phone + wide desktop + sheets)."""
+"""Runs Vane inside headless phoc across Spokane scenarios (phone + wide desktop + sheets)."""
 import os, pathlib, subprocess, sys, time
 
 LOOK = pathlib.Path("/look")
@@ -53,6 +53,7 @@ shot("spokane-10d-dark", scene="snow", dark=True, span="10d", lane="precip")
 shot("spokane-smoke-aqi", scene="smoke", dark=True, span="12h", lane="aqi")
 shot("spokane-storm-wind", scene="storm", dark=True, span="12h", lane="wind")
 shot("spokane-offline", scene="offline", dark=True, span="12h", lane="precip")
+shot("missoula-uncached", scene="uncached", dark=True)
 shot("spokane-places-sheet", scene="snow", dark=True, sheet="places")
 shot("spokane-places-light", scene="snow", dark=False, sheet="places")
 shot("spokane-alert-sheet", scene="snow", dark=True, sheet="alert")
@@ -83,5 +84,21 @@ def map_is_freed():
 
 
 map_is_freed()
+
+
+def window_is_freed():
+    """Closes the main window and expects its state gone before the app exits."""
+    env = dict(os.environ, WEATHER_FONTS="/fonts", WEATHER_LOOK_SCENE="snow", WEATHER_LOOK_CLOSE="1")
+    try:
+        out = subprocess.run(["/tmp/vane"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10).stdout
+    except subprocess.TimeoutExpired:
+        out = "did not exit"
+    freed = "window freed" in out
+    print("window freed on close" if freed else "window leaked after close", flush=True)
+    if not freed:
+        bad.append("window leak")
+
+
+window_is_freed()
 
 print("FAILED: " + ", ".join(bad) if bad else "PASSED")

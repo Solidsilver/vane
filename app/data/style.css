@@ -76,6 +76,7 @@ button.alert-pill {
   font-weight: 600;
   border-left: 3px solid #e67e22;
 }
+.alert-more { font-weight: 700; }
 .black button.alert-pill { background: #2b1a0c; color: #f8be82; }
 .paper button.alert-pill { background: #fae5d0; color: #7e3700; }
 
@@ -102,15 +103,11 @@ button.touch-icon {
 .black .readings-bar { background: #141417; }
 .paper .readings-bar { background: #d6e0e8; }
 
-togglebutton.reading-btn {
+button.reading-btn {
   min-height: 46px;
   padding: 4px 3px;
   border-radius: 9px;
-  background: transparent;
-  box-shadow: none;
 }
-.black togglebutton.reading-btn:checked { background: #2e2e35; }
-.paper togglebutton.reading-btn:checked { background: #ffffff; }
 .reading-title {
   font-size: 10.5px;
   opacity: 0.78;

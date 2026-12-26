@@ -107,9 +107,10 @@ pub fn spokane_snow() -> WeatherBundle {
             temp_p25_c: temp_c - spread * 0.65,
             temp_p75_c: temp_c + spread * 0.65,
             temp_p90_c: temp_c + spread * 1.25,
-            feels_c: temp_c - 3.2,
-            dew_point_c: temp_c - 1.8,
+            feels_c: Some(temp_c - 3.2),
+            dew_point_c: Some(temp_c - 1.8),
             precip_mm,
+            precip_known: true,
             precip_p90_mm,
             precip_prob,
             snow_cm: if kind == PrecipKind::Snow {
@@ -118,12 +119,12 @@ pub fn spokane_snow() -> WeatherBundle {
                 0.0
             },
             precip_kind: kind,
-            wind_kmh,
-            gust_kmh,
-            wind_deg: 215,
+            wind_kmh: Some(wind_kmh),
+            gust_kmh: Some(gust_kmh),
+            wind_deg: Some(215),
             cloud_pct,
             is_day,
-            weather_code,
+            weather_code: Some(weather_code),
             pressure_hpa: Some(pressure_hpa),
             uv_index: Some(if is_day {
                 (1.8 * (1.0 - cloud_pct as f64 / 130.0)).max(0.2)
@@ -132,6 +133,7 @@ pub fn spokane_snow() -> WeatherBundle {
             }),
             aqi_us: Some(26),
             pm25: Some(6.2),
+            spread_estimated: false,
         });
     }
 
@@ -242,15 +244,16 @@ pub fn spokane_storm() -> WeatherBundle {
         h.temp_p25_c += 7.8;
         h.temp_p75_c += 7.8;
         h.temp_p90_c += 7.8;
-        h.feels_c = h.temp_c - 3.6;
-        h.dew_point_c = h.temp_c - 1.4;
+        h.feels_c = Some(h.temp_c - 3.6);
+        h.dew_point_c = Some(h.temp_c - 1.4);
         if i < 10 {
-            h.wind_kmh = 36.0 + (i as f64 * 0.6).sin().abs() * 18.0;
-            h.gust_kmh = h.wind_kmh * 1.55;
+            let wind = 36.0 + (i as f64 * 0.6).sin().abs() * 18.0;
+            h.wind_kmh = Some(wind);
+            h.gust_kmh = Some(wind * 1.55);
             h.precip_mm = 3.2 + (i as f64 * 0.5).sin().abs() * 2.4;
             h.precip_p90_mm = h.precip_mm * 1.4;
             h.precip_kind = PrecipKind::Rain;
-            h.weather_code = 63;
+            h.weather_code = Some(63);
             h.pressure_hpa = Some(996.0 - (i as f64) * 0.7);
         } else if h.precip_kind == PrecipKind::Snow {
             h.precip_kind = PrecipKind::Rain;
@@ -289,18 +292,18 @@ pub fn spokane_smoke() -> WeatherBundle {
         h.temp_p25_c = t - sp * 0.6;
         h.temp_p75_c = t + sp * 0.6;
         h.temp_p90_c = t + sp * 1.2;
-        h.feels_c = t - 0.5;
-        h.dew_point_c = 7.0;
+        h.feels_c = Some(t - 0.5);
+        h.dew_point_c = Some(7.0);
         h.precip_mm = 0.0;
         h.precip_p90_mm = 0.0;
         h.precip_prob = 5;
         h.precip_kind = PrecipKind::None;
         h.cloud_pct = 35;
-        h.weather_code = 1;
+        h.weather_code = Some(1);
         h.is_day = (6..=20).contains(&hr);
         h.uv_index = Some(if h.is_day { 6.2 } else { 0.0 });
-        h.wind_kmh = 9.0;
-        h.gust_kmh = 15.0;
+        h.wind_kmh = Some(9.0);
+        h.gust_kmh = Some(15.0);
         h.pressure_hpa = Some(1016.0);
         let aqi = if i < 18 {
             158u16.saturating_sub((i * 3) as u16)
@@ -354,7 +357,7 @@ pub fn spokane_clear() -> WeatherBundle {
         h.temp_p75_c -= 9.0;
         h.temp_p90_c -= 9.0;
         h.cloud_pct = 8;
-        h.weather_code = 0;
+        h.weather_code = Some(0);
         h.aqi_us = Some(22);
         h.pm25 = Some(4.8);
     }

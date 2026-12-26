@@ -3,4 +3,5 @@ Description=Check NWS weather alerts for Vane
 
 [Service]
 Type=oneshot
+TimeoutStartSec=120
 ExecStart=%h/.local/bin/vane --check-alerts

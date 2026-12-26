@@ -54,6 +54,15 @@ pub struct MapAlerts {
 }
 
 impl MapAlerts {
+    /// When the first alert still in force at `now` stops being so.
+    pub fn next_expiry(&self, now: i64) -> Option<i64> {
+        self.alerts
+            .iter()
+            .map(|a| a.alert.last_valid())
+            .filter(|t| *t >= now)
+            .min()
+    }
+
     /// Every unexpired hazard at a point, most serious first.
     pub fn at(&self, lat: f64, lon: f64, now: i64) -> Vec<&MapAlert> {
         let mut hits: Vec<&MapAlert> = self
@@ -586,7 +595,8 @@ impl WindGrid {
             return None;
         }
         let (x, y) = project(lat, lon);
-        let x = if x < x0 { x + 1.0 } else { x };
+        // The copy of the world nearest the grid, so a point just past the western edge stays there
+        let x = x - (x - (x0 + x1) / 2.0).round();
         let last = (GRID - 1) as f64;
         let (gx, gy) = ((x - x0) / (x1 - x0) * last, (y - y0) / (y1 - y0) * last);
         if !(-0.51..=last + 0.51).contains(&gx) || !(-0.51..=last + 0.51).contains(&gy) {
@@ -740,6 +750,8 @@ mod tests {
         assert!((half.temp_c - 12.5).abs() < 0.1);
         assert!(half.from_deg < 1.0 || half.from_deg > 359.0, "{}", half.from_deg);
         assert!(grid.at(30.0, -80.0).is_none());
+        // Just outside the western edge reads the edge
+        assert!(grid.at(pts[10].0, pts[10].1 - 0.05).is_some());
     }
 
     #[test]

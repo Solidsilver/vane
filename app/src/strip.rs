@@ -58,8 +58,9 @@ impl WeatherStrip {
 
         let pick_index = {
             let state = state.clone();
-            let area = area.clone();
+            let area = area.downgrade();
             move |x: f64, y: f64| -> Option<usize> {
+                let area = area.upgrade()?;
                 let borrow = state.borrow();
                 let st = borrow.as_ref()?;
                 let slice = st.bundle.slice_for_span(st.now_ts, st.span);
@@ -92,9 +93,12 @@ impl WeatherStrip {
                 let pick = pick_index.clone();
                 let on_scrub = on_scrub.clone();
                 let last_emitted = last_emitted.clone();
-                let area_focus = area.clone();
-                drag.connect_drag_begin(move |_, sx, sy| {
-                    area_focus.grab_focus();
+                drag.connect_drag_begin(move |g, sx, sy| {
+                    if let Some(w) = g.widget() {
+                        w.grab_focus();
+                    }
+                    // The selection may have been reset elsewhere since the last touch
+                    last_emitted.set(None);
                     *origin.borrow_mut() = (sx, sy);
                     if let Some(idx) = pick(sx, sy) {
                         let val = if idx == 0 { None } else { Some(idx) };
@@ -166,6 +170,35 @@ impl WeatherStrip {
     pub fn update(&self, new_state: StripState) {
         *self.state.borrow_mut() = Some(new_state);
         self.widget.queue_draw();
+    }
+
+    /// Shows nothing and ignores input until the next `update`.
+    pub fn clear(&self) {
+        *self.state.borrow_mut() = None;
+        self.widget.queue_draw();
+    }
+}
+
+/// Runs of the slice whose band is all measured or all estimated, as (first, last, estimated). Neighbours
+/// share an end point, so the band has no gaps.
+fn band_runs(slice: &[HourSlot]) -> Vec<(usize, usize, bool)> {
+    let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+    for i in 1..slice.len() {
+        let guess = slice[i - 1].spread_estimated || slice[i].spread_estimated;
+        match runs.last_mut() {
+            Some(r) if r.2 == guess => r.1 = i,
+            _ => runs.push((i - 1, i, guess)),
+        }
+    }
+    runs
+}
+
+fn band_alpha(dark: bool, estimated: bool) -> f64 {
+    match (dark, estimated) {
+        (true, false) => 0.22,
+        (false, false) => 0.16,
+        (true, true) => 0.13,
+        (false, true) => 0.10,
     }
 }
 
@@ -562,32 +595,19 @@ fn draw_vertical(
         }
     }
 
-    // 5. Neutral ensemble band polygon (consistent across spans; dashed outline if synthetic)
-    cr.new_path();
-    for (i, slot) in slice.iter().enumerate() {
-        let (_, hi_c) = slot.temp_band_c(st.band);
-        let x = tx_at(st.units.temp(hi_c));
-        let y = y_at(i);
-        if i == 0 {
-            cr.move_to(x, y);
-        } else {
-            cr.line_to(x, y);
+    // 5. Neutral ensemble band, fainter where it is estimated rather than measured
+    for (first, last, estimated) in band_runs(slice) {
+        cr.new_path();
+        for (i, slot) in slice.iter().enumerate().take(last + 1).skip(first) {
+            cr.line_to(tx_at(st.units.temp(slot.temp_band_c(st.band).1)), y_at(i));
         }
+        for i in (first..=last).rev() {
+            cr.line_to(tx_at(st.units.temp(slice[i].temp_band_c(st.band).0)), y_at(i));
+        }
+        cr.close_path();
+        cr.set_source_rgba(pal.band.0, pal.band.1, pal.band.2, band_alpha(st.dark, estimated));
+        let _ = cr.fill();
     }
-    for i in (0..n).rev() {
-        let (lo_c, _) = slice[i].temp_band_c(st.band);
-        cr.line_to(tx_at(st.units.temp(lo_c)), y_at(i));
-    }
-    cr.close_path();
-    let band_alpha = if st.bundle.has_ensemble {
-        if st.dark { 0.22 } else { 0.16 }
-    } else if st.dark {
-        0.13
-    } else {
-        0.10
-    };
-    cr.set_source_rgba(pal.band.0, pal.band.1, pal.band.2, band_alpha);
-    let _ = cr.fill();
 
     // Forecast trace (warm above freezing, cool ice-blue at/below freezing)
     cr.set_line_width(2.6);
@@ -727,7 +747,9 @@ fn draw_vertical_lane(
         Lane::Wind => {
             let max_w = slice
                 .iter()
-                .map(|s| st.units.wind(s.gust_kmh.max(s.wind_kmh)))
+                .flat_map(|s| [s.gust_kmh, s.wind_kmh])
+                .flatten()
+                .map(|v| st.units.wind(v))
                 .fold(25.0, f64::max);
             let max_w = (max_w / 10.0).ceil() * 10.0;
             cr.set_source_rgb(pal.low.0, pal.low.1, pal.low.2);
@@ -760,11 +782,13 @@ fn draw_vertical_lane(
                 let chunk = &slice[start..end];
                 let sus = chunk
                     .iter()
-                    .map(|s| st.units.wind(s.wind_kmh))
+                    .filter_map(|s| s.wind_kmh)
+                    .map(|v| st.units.wind(v))
                     .fold(0.0, f64::max);
                 let gust = chunk
                     .iter()
-                    .map(|s| st.units.wind(s.gust_kmh))
+                    .filter_map(|s| s.gust_kmh)
+                    .map(|v| st.units.wind(v))
                     .fold(0.0, f64::max);
                 let mid_idx = (start + end - 1) as f64 * 0.5;
                 let yc = top + (mid_idx / (n - 1) as f64) * (bot - top);
@@ -1092,30 +1116,19 @@ fn draw_horizontal(
         }
     }
 
-    // 4. Neutral ensemble band + forecast curve
-    cr.new_path();
-    for (i, s) in slice.iter().enumerate() {
-        let (_, hi_c) = s.temp_band_c(st.band);
-        let x = x_at(i);
-        let y = ty_at(st.units.temp(hi_c));
-        if i == 0 {
-            cr.move_to(x, y);
-        } else {
-            cr.line_to(x, y);
+    // 4. Neutral ensemble band (fainter where estimated) + forecast curve
+    for (first, last, estimated) in band_runs(slice) {
+        cr.new_path();
+        for (i, slot) in slice.iter().enumerate().take(last + 1).skip(first) {
+            cr.line_to(x_at(i), ty_at(st.units.temp(slot.temp_band_c(st.band).1)));
         }
+        for i in (first..=last).rev() {
+            cr.line_to(x_at(i), ty_at(st.units.temp(slice[i].temp_band_c(st.band).0)));
+        }
+        cr.close_path();
+        cr.set_source_rgba(pal.band.0, pal.band.1, pal.band.2, band_alpha(st.dark, estimated));
+        let _ = cr.fill();
     }
-    for i in (0..n).rev() {
-        let (lo_c, _) = slice[i].temp_band_c(st.band);
-        cr.line_to(x_at(i), ty_at(st.units.temp(lo_c)));
-    }
-    cr.close_path();
-    cr.set_source_rgba(
-        pal.band.0,
-        pal.band.1,
-        pal.band.2,
-        if st.dark { 0.22 } else { 0.16 },
-    );
-    let _ = cr.fill();
 
     cr.set_line_width(2.6);
     for i in 0..(n - 1) {
@@ -1213,7 +1226,9 @@ fn draw_horizontal(
         Lane::Wind => {
             let max_w = (slice
                 .iter()
-                .map(|s| st.units.wind(s.gust_kmh.max(s.wind_kmh)))
+                .flat_map(|s| [s.gust_kmh, s.wind_kmh])
+                .flatten()
+                .map(|v| st.units.wind(v))
                 .fold(25.0, f64::max)
                 / 10.0)
                 .ceil()
@@ -1238,11 +1253,13 @@ fn draw_horizontal(
                 let chunk = &slice[start..end];
                 let sus = chunk
                     .iter()
-                    .map(|s| st.units.wind(s.wind_kmh))
+                    .filter_map(|s| s.wind_kmh)
+                    .map(|v| st.units.wind(v))
                     .fold(0.0, f64::max);
                 let gust = chunk
                     .iter()
-                    .map(|s| st.units.wind(s.gust_kmh))
+                    .filter_map(|s| s.gust_kmh)
+                    .map(|v| st.units.wind(v))
                     .fold(0.0, f64::max);
                 let xc = left + ((start + end - 1) as f64 * 0.5 / (n - 1) as f64) * plot_w;
                 let x = xc - bw * 0.5;

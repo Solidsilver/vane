@@ -23,7 +23,8 @@ pub fn save_cached_gps(cache: &Cache, place: &Place) {
     }
 }
 
-/// Attempts a single Neighborhood-level location fix from GeoClue2 on the system bus.
+/// Attempts a single Neighborhood-level location fix from GeoClue2 on the system bus. Stores nothing: the
+/// caller first checks that GPS is still wanted.
 pub fn fetch_gps_place() -> Result<Place, String> {
     let conn = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE)
         .map_err(|e| format!("system bus: {e}"))?;
@@ -95,32 +96,22 @@ pub fn fetch_gps_place() -> Result<Place, String> {
     let result = if !loc_path.is_empty() {
         let lat = get_prop(&conn, &loc_path, LOC_IFACE, "Latitude").and_then(|v| v.get::<f64>());
         let lon = get_prop(&conn, &loc_path, LOC_IFACE, "Longitude").and_then(|v| v.get::<f64>());
-        let desc = get_prop(&conn, &loc_path, LOC_IFACE, "Description")
-            .and_then(|v| v.str().map(str::to_string))
-            .unwrap_or_default();
 
         match (lat, lon) {
             (Some(lat), Some(lon)) => {
                 // Round to 2 decimals (~1.1 km) before storing or sending to weather APIs (#13)
                 let lat = (lat * 100.0).round() / 100.0;
                 let lon = (lon * 100.0).round() / 100.0;
-                let place = Place {
+                // GeoClue's description can name a street, so it is not used
+                Ok(Place {
                     id: "gps-current".into(),
-                    name: if desc.is_empty() {
-                        "Current location".into()
-                    } else {
-                        desc
-                    },
+                    name: "Current location".into(),
                     region: format!("{lat:.2}°, {lon:.2}°"),
                     lat,
                     lon,
                     elevation_ft: None,
                     is_gps: true,
-                };
-                if let Ok(cache) = Cache::open_default() {
-                    save_cached_gps(&cache, &place);
-                }
-                Ok(place)
+                })
             }
             _ => Err("GPS returned no coordinates".into()),
         }

@@ -2,7 +2,7 @@
 name = "weather-core"
 version = "0.1.0"
 edition = "2024"
-description = "Weather data, ensemble uncertainty, caching, and radar math for Linux Weather"
+description = "Weather data, ensemble uncertainty, caching, and map layers for Vane"
 
 [dependencies]
 rusqlite = "0.37"
