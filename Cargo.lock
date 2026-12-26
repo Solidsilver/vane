@@ -680,21 +680,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "linux-weather"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "glib-build-tools",
- "gtk4",
- "libadwaita",
- "pango",
- "pangocairo",
- "serde",
- "serde_json",
- "weather-core",
-]
-
-[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1122,6 +1107,21 @@ name = "utf8-zero"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
+
+[[package]]
+name = "vane"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "glib-build-tools",
+ "gtk4",
+ "libadwaita",
+ "pango",
+ "pangocairo",
+ "serde",
+ "serde_json",
+ "weather-core",
+]
 
 [[package]]
 name = "vcpkg"

@@ -1,0 +1,6 @@
+[Unit]
+Description=Check NWS weather alerts for Vane
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/vane --check-alerts

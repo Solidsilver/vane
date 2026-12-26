@@ -194,8 +194,73 @@ button.radar-btn {
 .black .alert-card { background: #26262b; }
 .paper .alert-card { background: #ffffff; }
 
-.radar-controls {
-  padding: 10px 14px 10px 14px;
+/* Map */
+.map-layers {
+  margin: 8px 14px 0 14px;
+  border-radius: 14px;
+  padding: 2px;
+}
+.map-layers toggle {
+  min-height: 44px;
+  padding: 0 4px;
+  border-radius: 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.black .map-layers { background: #141417; }
+.paper .map-layers { background: #d4dee7; }
+button.map-alerts {
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 99px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.map-side button, .map-controls button {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+  border-radius: 14px;
+}
+.map-controls scale {
+  min-height: 44px;
+  padding: 2px 10px;
+}
+/* Solid, because radar and cloud colours pass underneath */
+.black .map-side button, .black .map-card { background: #1c1c20; color: #f2f1ec; }
+.paper .map-side button, .paper .map-card { background: #ffffff; color: #101c27; }
+.paper .map-side button, .paper .map-card { box-shadow: 0 0 0 1px #b4c3cf; }
+.black .map-side button, .black .map-card { box-shadow: 0 0 0 1px #3a3a42; }
+.map-card {
+  padding: 5px 12px;
+  border-radius: 14px;
+  font-size: 13.5px;
+}
+.map-card button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  margin-right: -8px;
+}
+button.map-retry {
+  padding: 0 12px;
+  border-radius: 10px;
+  background: transparent;
+  box-shadow: none;
+  font-weight: 700;
+  text-decoration: underline;
+}
+.map-controls {
+  min-height: 48px;
+  padding: 7px 14px;
+}
+.map-caption {
+  font-size: 13.5px;
+}
+.map-credit {
+  padding: 4px 14px 10px 14px;
+  font-size: 11px;
+  opacity: 0.8;
 }
 .radar-time-label {
   font-family: "Sofia Sans Extra Condensed", "Adwaita Sans", sans-serif;

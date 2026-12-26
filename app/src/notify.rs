@@ -22,14 +22,14 @@ pub fn send_alert_notification(place: &Place, alert: &Alert) -> Result<(), Strin
     };
     let mut hints: HashMap<&str, gtk::glib::Variant> = HashMap::new();
     hints.insert("urgency", urgency.to_variant());
-    hints.insert("desktop-entry", "mobi.wilson.Weather".to_variant());
+    hints.insert("desktop-entry", "mobi.wilson.Vane".to_variant());
     hints.insert("category", "weather.alert".to_variant());
 
     let actions: Vec<&str> = Vec::new();
     let args = (
-        "Linux Weather",
+        "Vane",
         0u32,
-        "mobi.wilson.Weather",
+        "mobi.wilson.Vane",
         summary.as_str(),
         body.as_str(),
         actions,

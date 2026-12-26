@@ -1,4 +1,4 @@
-//! Atomic persistent settings in ~/.config/linux-weather/settings.json.
+//! Atomic persistent settings in ~/.config/vane/settings.json.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use weather_core::model::{BandWidth, Lane, Place, Span, Units};
@@ -36,12 +36,12 @@ impl Default for Settings {
 impl Settings {
     pub fn path() -> PathBuf {
         if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(cfg).join("linux-weather/settings.json");
+            return PathBuf::from(cfg).join("vane/settings.json");
         }
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        home.join(".config/linux-weather/settings.json")
+        home.join(".config/vane/settings.json")
     }
 
     pub fn load() -> Self {

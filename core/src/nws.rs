@@ -6,7 +6,7 @@ use crate::time::{now_unix, parse_iso8601};
 use serde_json::Value;
 use std::time::Duration;
 
-const USER_AGENT: &str = "(LinuxWeather/0.1, https://github.com/solidsilver/linux-weather)";
+const USER_AGENT: &str = "(Vane/0.1, https://github.com/solidsilver/linux-weather)";
 
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -169,103 +169,105 @@ pub fn parse_alerts_geojson(val: &Value, now: i64) -> Vec<Alert> {
     let Some(features) = val.get("features").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
-    let mut alerts = Vec::new();
-    for f in features {
-        let Some(p) = f.get("properties") else { continue };
-        // Ignore test / draft / exercise messages (#6)
-        if let Some(status) = p.get("status").and_then(|v| v.as_str())
-            && status != "Actual"
-        {
-            continue;
-        }
-        let id = p
-            .get("id")
-            .and_then(|v| v.as_str())
-            .or_else(|| f.get("id").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string();
-        let event = p
-            .get("event")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Weather Alert")
-            .to_string();
-        let headline = p
-            .get("headline")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&event)
-            .to_string();
-        let description = reflow_nws_text(p.get("description").and_then(|v| v.as_str()).unwrap_or(""));
-        let instruction = p
-            .get("instruction")
-            .and_then(|v| v.as_str())
-            .map(reflow_nws_text)
-            .filter(|s| !s.is_empty());
-        let severity = match p.get("severity").and_then(|v| v.as_str()).unwrap_or("") {
-            "Extreme" => AlertSeverity::Extreme,
-            "Severe" => AlertSeverity::Severe,
-            "Moderate" => AlertSeverity::Moderate,
-            _ => AlertSeverity::Minor,
-        };
+    features
+        .iter()
+        .filter_map(|f| parse_alert_feature(f, now))
+        .collect()
+}
 
-        // Chain `.and_then(Value::as_str)` so JSON `null` falls through cleanly (C2)
-        let onset = p
-            .get("onset")
-            .and_then(|v| v.as_str())
-            .and_then(|s| parse_iso8601(s, 0))
-            .or_else(|| {
-                p.get("effective")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| parse_iso8601(s, 0))
-            })
-            .unwrap_or(now);
-
-        // Keep `ends` as Option<i64> ("until further notice" when NWS sends `ends: null`) (C2)
-        let ends = p
-            .get("ends")
-            .and_then(|v| v.as_str())
-            .and_then(|s| parse_iso8601(s, 0));
-
-        let message_expires = p
-            .get("expires")
-            .and_then(|v| v.as_str())
-            .and_then(|s| parse_iso8601(s, 0))
-            .unwrap_or(onset + 12 * 3600);
-
-        let area = p
-            .get("areaDesc")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let references = p
-            .get("references")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|r| r.get("identifier").and_then(|v| v.as_str()).map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let alert = Alert {
-            id,
-            event,
-            headline,
-            description,
-            instruction,
-            severity,
-            onset,
-            ends,
-            message_expires,
-            area,
-            references,
-        };
-        if !alert.is_expired(now) {
-            alerts.push(alert);
-        }
+/// One alert feature, or `None` for tests, drafts, and expired alerts.
+pub fn parse_alert_feature(f: &Value, now: i64) -> Option<Alert> {
+    let p = f.get("properties")?;
+    // Ignore test / draft / exercise messages (#6)
+    if let Some(status) = p.get("status").and_then(|v| v.as_str())
+        && status != "Actual"
+    {
+        return None;
     }
-    alerts
+    let id = p
+        .get("id")
+        .and_then(|v| v.as_str())
+        .or_else(|| f.get("id").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let event = p
+        .get("event")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Weather Alert")
+        .to_string();
+    let headline = p
+        .get("headline")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&event)
+        .to_string();
+    let description = reflow_nws_text(p.get("description").and_then(|v| v.as_str()).unwrap_or(""));
+    let instruction = p
+        .get("instruction")
+        .and_then(|v| v.as_str())
+        .map(reflow_nws_text)
+        .filter(|s| !s.is_empty());
+    let severity = match p.get("severity").and_then(|v| v.as_str()).unwrap_or("") {
+        "Extreme" => AlertSeverity::Extreme,
+        "Severe" => AlertSeverity::Severe,
+        "Moderate" => AlertSeverity::Moderate,
+        _ => AlertSeverity::Minor,
+    };
+
+    // Chain `.and_then(Value::as_str)` so JSON `null` falls through cleanly (C2)
+    let onset = p
+        .get("onset")
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_iso8601(s, 0))
+        .or_else(|| {
+            p.get("effective")
+                .and_then(|v| v.as_str())
+                .and_then(|s| parse_iso8601(s, 0))
+        })
+        .unwrap_or(now);
+
+    // Keep `ends` as Option<i64> ("until further notice" when NWS sends `ends: null`) (C2)
+    let ends = p
+        .get("ends")
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_iso8601(s, 0));
+
+    let message_expires = p
+        .get("expires")
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_iso8601(s, 0))
+        .unwrap_or(onset + 12 * 3600);
+
+    let area = p
+        .get("areaDesc")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let references = p
+        .get("references")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| r.get("identifier").and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let alert = Alert {
+        id,
+        event,
+        headline,
+        description,
+        instruction,
+        severity,
+        onset,
+        ends,
+        message_expires,
+        area,
+        references,
+    };
+    (!alert.is_expired(now)).then_some(alert)
 }
 
 /// Reflow NWS 72-column hard line wraps while preserving paragraph breaks and bullet lines.

@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodically check NWS weather alerts (every 15 minutes; catches up on resume)
+Description=Periodically check NWS weather alerts for Vane (every 15 minutes; catches up on resume)
 
 [Timer]
 OnCalendar=*:0/15

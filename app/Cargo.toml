@@ -1,8 +1,8 @@
 [package]
-name = "linux-weather"
+name = "vane"
 version = "0.1.0"
 edition = "2024"
-description = "A tool-grade weather instrument for Linux phones and desktops"
+description = "Vane — a tool-grade weather instrument for Linux phones and desktops"
 
 [dependencies]
 weather-core = { path = "../core" }

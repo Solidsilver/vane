@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vane — Multi-Layer Map Screenshots</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    font-family: var(--font-sans, Inter, -apple-system, BlinkMacSystemFont, sans-serif);
+    color: var(--foreground, #e5e7eb);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+  }
+  .wide {
+    margin-top: 12px;
+  }
+  @media (max-width: 600px) {
+    .grid { grid-template-columns: repeat(2, 1fr); }
+  }
+  figure {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  img {
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 10px;
+    border: 1px solid var(--border, rgba(127,127,127,0.28));
+  }
+  figcaption {
+    font-size: 12px;
+    color: var(--muted-foreground, #9ca3af);
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+<div class="grid">
+  <figure>
+    <img src="../target/look/spokane-map-radar.png" alt="NEXRAD Radar">
+    <figcaption>NEXRAD Radar + NWS alerts</figcaption>
+  </figure>
+  <figure>
+    <img src="../target/look/spokane-map-satellite.png" alt="GOES-West IR Satellite">
+    <figcaption>GOES-West IR cloud tops</figcaption>
+  </figure>
+  <figure>
+    <img src="../target/look/spokane-map-smoke.png" alt="NOAA HMS Smoke">
+    <figcaption>NOAA HMS wildfire smoke</figcaption>
+  </figure>
+  <figure>
+    <img src="../target/look/spokane-map-wind.png" alt="Wind and Temp grid">
+    <figcaption>Wind &amp; temperature grid</figcaption>
+  </figure>
+</div>
+<div class="wide">
+  <figure>
+    <img src="../target/look/spokane-map-wide.png" alt="Desktop wide map with tap readout">
+    <figcaption>Adaptive desktop map with point readout (35 dBZ, moderate)</figcaption>
+  </figure>
+</div>
+</body>
+</html>

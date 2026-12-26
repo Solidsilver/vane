@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Duration;
 
-const USER_AGENT: &str = "LinuxWeather/0.1 (+https://github.com/solidsilver/linux-weather)";
+const USER_AGENT: &str = "Vane/0.1 (+https://github.com/solidsilver/linux-weather)";
 
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()

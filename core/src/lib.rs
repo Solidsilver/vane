@@ -1,10 +1,13 @@
 //! Pure-Rust weather engine: NWS observations & alerts, Open-Meteo ensemble & AQI,
-//! SQLite WAL cache, and IEM NEXRAD radar tiles.
+//! SQLite WAL cache, and the map's base layer, imagery, and overlays.
+pub mod basemap;
 pub mod cache;
+pub mod imagery;
+pub mod map;
 pub mod model;
 pub mod nws;
 pub mod open_meteo;
-pub mod radar;
+pub mod overlays;
 pub mod sample;
 pub mod time;
 

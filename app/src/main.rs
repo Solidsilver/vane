@@ -1,7 +1,11 @@
-//! Linux Weather — a tool-grade weather instrument for Linux phones and desktops.
+//! Vane — a tool-grade weather instrument for Linux phones and desktops.
 mod location;
+mod map_canvas;
+mod map_draw;
+#[cfg(feature = "look")]
+mod map_fixture;
+mod map_view;
 mod notify;
-mod radar_view;
 mod settings;
 mod strip;
 
@@ -18,7 +22,7 @@ use weather_core::model::{
 };
 use weather_core::time::{format_age, format_alert_window, format_hhmm, honest_time_label, now_unix};
 
-const APP_ID: &str = "mobi.wilson.Weather";
+const APP_ID: &str = "mobi.wilson.Vane";
 const FONT_FILE: &str = "SofiaSansExtraCondensed.ttf";
 
 fn main() -> glib::ExitCode {
@@ -34,7 +38,7 @@ fn main() -> glib::ExitCode {
     gio::resources_register_include!("weather.gresource").expect("gresource compiled in");
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        .resource_base_path("/mobi/wilson/Weather")
+        .resource_base_path("/mobi/wilson/Vane")
         .build();
 
     app.connect_startup(|_| {
@@ -58,7 +62,7 @@ fn run_alert_check() -> bool {
     let cache = match Cache::open_default() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("linux-weather --check-alerts: {e}");
+            eprintln!("vane --check-alerts: {e}");
             return false;
         }
     };
@@ -74,7 +78,7 @@ fn run_alert_check() -> bool {
         match notify::send_alert_notification(&place, &alert) {
             Ok(()) => cache.mark_alert_seen(&alert.id),
             Err(e) => {
-                eprintln!("linux-weather notify failed for {}: {e}", alert.id);
+                eprintln!("vane notify failed for {}: {e}", alert.id);
                 all_ok = false;
             }
         }
@@ -86,7 +90,7 @@ fn load_font() {
     let data = [glib::user_data_dir()]
         .into_iter()
         .chain(glib::system_data_dirs())
-        .map(|d| d.join("linux-weather/fonts"));
+        .map(|d| d.join("vane/fonts"));
     let given = std::env::var_os("WEATHER_FONTS").map(std::path::PathBuf::from);
     if let Some(font) = given
         .into_iter()
@@ -101,7 +105,7 @@ fn load_font() {
 
 fn load_css() {
     let provider = gtk::CssProvider::new();
-    provider.load_from_resource("/mobi/wilson/Weather/style.css");
+    provider.load_from_resource("/mobi/wilson/Vane/style.css");
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -191,7 +195,7 @@ impl Ui {
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
-            .title("Weather")
+            .title("Vane")
             .default_width(default_w)
             .default_height(default_h)
             .build();
@@ -357,7 +361,7 @@ impl Ui {
 
         let radar_btn = gtk::Button::builder()
             .label("Map")
-            .tooltip_text("Past 50-minute NEXRAD radar")
+            .tooltip_text("Radar, satellite, smoke, and wind map")
             .css_classes(["radar-btn"])
             .build();
 
@@ -484,14 +488,7 @@ impl Ui {
         {
             let ui_cb = ui.clone();
             radar_btn.connect_clicked(move |_| {
-                let place = ui_cb.settings.borrow().active_place();
-                let off = ui_cb
-                    .bundle
-                    .borrow()
-                    .as_ref()
-                    .map(|b| b.utc_offset_sec)
-                    .unwrap_or(-8 * 3600);
-                radar_view::present_radar_dialog(&ui_cb.window, place, off, ui_cb.is_dark());
+                ui_cb.open_map(map_draw::Layer::Radar);
             });
         }
         {
@@ -619,9 +616,10 @@ impl Ui {
                 glib::idle_add_local_once(move || match sheet.as_str() {
                     "places" => ui_cb.open_places_sheet(),
                     "alert" => ui_cb.open_alert_sheet(),
-                    "radar" => {
-                        let place = ui_cb.settings.borrow().active_place();
-                        radar_view::present_radar_dialog(&ui_cb.window, place, -8 * 3600, ui_cb.is_dark());
+                    #[cfg(feature = "look")]
+                    "map" => {
+                        let layer = std::env::var("WEATHER_LOOK_LAYER").unwrap_or_default();
+                        ui_cb.open_map(map_view::look::layer(&layer));
                     }
                     _ => {}
                 });
@@ -945,6 +943,35 @@ impl Ui {
             dark,
             selected: self.selected.get(),
         });
+    }
+
+    fn open_map(&self, layer: map_draw::Layer) {
+        let offset = self
+            .bundle
+            .borrow()
+            .as_ref()
+            .map(|b| b.utc_offset_sec)
+            .unwrap_or(-8 * 3600);
+        let window = self.window.downgrade();
+        let fixed_now = self.fixed_now.get();
+        // A look build can also show the map with live data, for checking the real services
+        #[cfg(feature = "look")]
+        let fixed_now = fixed_now.filter(|_| std::env::var_os("WEATHER_LOOK_LIVE").is_none());
+        map_view::present_map_dialog(
+            &self.window,
+            map_view::MapOptions {
+                place: self.settings.borrow().active_place(),
+                utc_offset_sec: offset,
+                units: self.settings.borrow().units,
+                fixed_now,
+                layer,
+                show_alerts: Box::new(move |alerts| {
+                    if let Some(w) = window.upgrade() {
+                        present_alerts_dialog(&w, alerts, offset);
+                    }
+                }),
+            },
+        );
     }
 
     fn open_alert_sheet(&self) {

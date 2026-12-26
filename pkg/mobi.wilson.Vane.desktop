@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Weather
+Name=Vane
 Comment=Tool-grade weather instrument for Linux phones and desktops
-Exec=linux-weather
-Icon=mobi.wilson.Weather
+Exec=vane
+Icon=mobi.wilson.Vane
 Terminal=false
 Categories=Utility;Science;
 StartupNotify=true

@@ -48,6 +48,7 @@ impl Cache {
                 fetched_at INTEGER NOT NULL,
                 bytes BLOB NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS radar_tiles_age ON radar_tiles (fetched_at);
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -141,29 +142,37 @@ impl Cache {
         );
     }
 
-    pub fn get_radar_tile(&self, tile_key: &str, max_age_sec: i64) -> Option<Vec<u8>> {
-        let cutoff = now_unix() - max_age_sec;
+    /// A cached map payload (tile or overlay) and when it was stored.
+    pub fn get_blob(&self, key: &str) -> Option<(Vec<u8>, i64)> {
         self.conn
             .query_row(
-                "SELECT bytes FROM radar_tiles WHERE tile_key = ?1 AND fetched_at >= ?2",
-                params![tile_key, cutoff],
-                |r| r.get(0),
+                "SELECT bytes, fetched_at FROM radar_tiles WHERE tile_key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .ok()
             .flatten()
     }
 
-    pub fn put_radar_tile(&self, tile_key: &str, bytes: &[u8]) {
-        let now = now_unix();
+    pub fn put_blob(&self, key: &str, bytes: &[u8]) {
         let _ = self.conn.execute(
             "INSERT OR REPLACE INTO radar_tiles (tile_key, fetched_at, bytes) VALUES (?1, ?2, ?3)",
-            params![tile_key, now, bytes],
+            params![key, now_unix(), bytes],
         );
-        // Keep cache tidy (max ~400 tiles)
+    }
+
+    pub fn delete_blob(&self, key: &str) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM radar_tiles WHERE tile_key = ?1", params![key]);
+    }
+
+    /// Keeps the newest `keep` map payloads (about 15 KB each).
+    pub fn prune_blobs(&self, keep: u32) {
         let _ = self.conn.execute(
-            "DELETE FROM radar_tiles WHERE tile_key NOT IN (SELECT tile_key FROM radar_tiles ORDER BY fetched_at DESC LIMIT 400)",
-            [],
+            "DELETE FROM radar_tiles WHERE fetched_at < (SELECT fetched_at FROM radar_tiles ORDER BY fetched_at DESC LIMIT 1 OFFSET ?1)",
+            params![keep],
         );
     }
 
@@ -185,12 +194,12 @@ impl Cache {
 
 pub fn default_db_path() -> PathBuf {
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(data_home).join("linux-weather/cache.db");
+        return PathBuf::from(data_home).join("vane/cache.db");
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    home.join(".local/share/linux-weather/cache.db")
+    home.join(".local/share/vane/cache.db")
 }
 
 #[cfg(test)]
@@ -210,5 +219,28 @@ mod tests {
         assert!(!cache.is_alert_seen("alert-1"));
         cache.mark_alert_seen("alert-1");
         assert!(cache.is_alert_seen("alert-1"));
+    }
+
+    #[test]
+    fn blobs_store_replace_and_prune() {
+        let cache = Cache::open(Path::new(":memory:")).unwrap();
+        assert!(cache.get_blob("a").is_none());
+        cache.put_blob("a", b"1");
+        cache.put_blob("a", b"2");
+        assert_eq!(cache.get_blob("a").unwrap().0, b"2");
+        for i in 0..5 {
+            cache
+                .conn
+                .execute(
+                    "INSERT INTO radar_tiles (tile_key, fetched_at, bytes) VALUES (?1, ?2, x'00')",
+                    params![format!("old{i}"), i],
+                )
+                .unwrap();
+        }
+        cache.prune_blobs(2);
+        assert!(cache.get_blob("a").is_some() && cache.get_blob("old3").is_some());
+        assert!(cache.get_blob("old1").is_none());
+        cache.delete_blob("a");
+        assert!(cache.get_blob("a").is_none());
     }
 }
