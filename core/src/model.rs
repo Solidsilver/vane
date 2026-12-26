@@ -1,0 +1,679 @@
+//! Domain model and honest-reading helpers for Linux Weather.
+use crate::time::{format_hhmm, local_day_index, weekday_short};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    pub id: String,
+    pub name: String,
+    pub region: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub elevation_ft: Option<i32>,
+    #[serde(default)]
+    pub is_gps: bool,
+}
+
+impl Place {
+    pub fn spokane() -> Self {
+        Self {
+            id: "spokane-wa".into(),
+            name: "Spokane".into(),
+            region: "WA".into(),
+            lat: 47.6588,
+            lon: -117.4260,
+            elevation_ft: Some(1843),
+            is_gps: false,
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        if self.region.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}, {}", self.name, self.region)
+        }
+    }
+
+    /// Rough US + territory bounds (CONUS, Alaska, Hawaii, PR/USVI, Guam/CNMI).
+    pub fn is_us(&self) -> bool {
+        let conus = (24.4..=49.4).contains(&self.lat) && (-125.0..=-66.9).contains(&self.lon);
+        let alaska = (51.2..=71.5).contains(&self.lat) && (-179.2..=-129.9).contains(&self.lon);
+        let hawaii = (18.8..=22.3).contains(&self.lat) && (-160.3..=-154.7).contains(&self.lon);
+        let pr_vi = (17.6..=18.6).contains(&self.lat) && (-67.4..=-64.5).contains(&self.lon);
+        let guam = (13.2..=15.4).contains(&self.lat) && (144.6..=146.0).contains(&self.lon);
+        conus || alaska || hawaii || pr_vi || guam
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Units {
+    pub metric: bool,
+}
+
+impl Units {
+    pub fn temp(self, c: f64) -> f64 {
+        if self.metric { c } else { c * 9.0 / 5.0 + 32.0 }
+    }
+
+    pub fn temp_spread(self, dc: f64) -> f64 {
+        if self.metric { dc } else { dc * 9.0 / 5.0 }
+    }
+
+    pub fn temp_unit(self) -> &'static str {
+        if self.metric { "°C" } else { "°F" }
+    }
+
+    pub fn freezing_value(self) -> f64 {
+        if self.metric { 0.0 } else { 32.0 }
+    }
+
+    pub fn wind(self, kmh: f64) -> f64 {
+        if self.metric { kmh } else { kmh * 0.621_371 }
+    }
+
+    pub fn wind_unit(self) -> &'static str {
+        if self.metric { "km/h" } else { "mph" }
+    }
+
+    pub fn precip_unit(self) -> &'static str {
+        if self.metric { "mm/h" } else { "in/h" }
+    }
+
+    pub fn format_precip_rate(self, mm: f64) -> String {
+        if mm < 0.05 {
+            return "0".into();
+        }
+        if self.metric {
+            if mm < 10.0 {
+                format!("{mm:.1}")
+            } else {
+                format!("{mm:.0}")
+            }
+        } else {
+            let inches = mm / 25.4;
+            if inches < 0.01 {
+                "<0.01".into()
+            } else {
+                format!("{inches:.2}")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BandWidth {
+    Narrow50,
+    #[default]
+    Wide80,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Span {
+    #[default]
+    Hours12,
+    Days2,
+    Days10,
+}
+
+impl Span {
+    /// Number of hourly intervals (slice uses `hours() + 1` points so 12 h spans 12 full hours).
+    pub fn hours(self) -> usize {
+        match self {
+            Self::Hours12 => 12,
+            Self::Days2 => 48,
+            Self::Days10 => 240,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hours12 => "12 h",
+            Self::Days2 => "2 d",
+            Self::Days10 => "10 d",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Lane {
+    #[default]
+    Precip,
+    Wind,
+    Aqi,
+    Uv,
+    Pressure,
+}
+
+impl Lane {
+    pub const ALL: [Lane; 5] = [Lane::Precip, Lane::Wind, Lane::Aqi, Lane::Uv, Lane::Pressure];
+
+    pub fn title(self, units: Units) -> String {
+        match self {
+            Self::Precip => format!("Precip {}", units.precip_unit()),
+            Self::Wind => format!("Wind {}", units.wind_unit()),
+            Self::Aqi => "AQI".into(),
+            Self::Uv => "UV".into(),
+            Self::Pressure => "hPa".into(),
+        }
+    }
+
+    pub fn short_title(self, units: Units) -> &'static str {
+        match self {
+            Self::Precip => {
+                if units.metric {
+                    "mm/h"
+                } else {
+                    "in/h"
+                }
+            }
+            Self::Wind => units.wind_unit(),
+            Self::Aqi => "AQI",
+            Self::Uv => "UV",
+            Self::Pressure => "hPa",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PrecipKind {
+    #[default]
+    None,
+    Rain,
+    Snow,
+    Freezing,
+    Mixed,
+}
+
+impl PrecipKind {
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Freezing => "Freezing rain",
+            Self::Snow => "Snow",
+            Self::Mixed => "Wintry mix",
+            Self::Rain | Self::None => "Rain",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Observation {
+    pub temp_c: f64,
+    pub feels_like_c: Option<f64>,
+    pub station_id: String,
+    pub station_name: String,
+    pub observed_at: i64,
+    pub condition: String,
+}
+
+impl Observation {
+    /// True if observed within the last 90 minutes.
+    pub fn is_fresh(&self, now_ts: i64) -> bool {
+        let age = now_ts - self.observed_at;
+        (-300..=5400).contains(&age)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HourSlot {
+    pub ts: i64,
+    pub temp_c: f64,
+    pub temp_p10_c: f64,
+    pub temp_p25_c: f64,
+    pub temp_p75_c: f64,
+    pub temp_p90_c: f64,
+    pub feels_c: f64,
+    pub dew_point_c: f64,
+    pub precip_mm: f64,
+    pub precip_p90_mm: f64,
+    pub precip_prob: u8,
+    pub snow_cm: f64,
+    #[serde(default)]
+    pub precip_kind: PrecipKind,
+    pub wind_kmh: f64,
+    pub gust_kmh: f64,
+    pub wind_deg: u16,
+    pub cloud_pct: u8,
+    pub is_day: bool,
+    pub weather_code: u8,
+    pub pressure_hpa: Option<f64>,
+    pub uv_index: Option<f64>,
+    pub aqi_us: Option<u16>,
+    pub pm25: Option<f64>,
+}
+
+impl HourSlot {
+    pub fn temp_band_c(&self, band: BandWidth) -> (f64, f64) {
+        match band {
+            BandWidth::Narrow50 => (self.temp_p25_c, self.temp_p75_c),
+            BandWidth::Wide80 => (self.temp_p10_c, self.temp_p90_c),
+        }
+    }
+
+    pub fn condition_word(&self) -> &'static str {
+        wmo_word(self.weather_code, self.precip_kind)
+    }
+
+    pub fn wind_cardinal(&self) -> &'static str {
+        deg_to_cardinal(self.wind_deg)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Min15Slot {
+    pub ts: i64,
+    pub precip_mm: f64,
+    #[serde(default)]
+    pub precip_kind: PrecipKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SunEvent {
+    pub ts: i64,
+    pub is_rise: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AlertSeverity {
+    Minor = 1,
+    Moderate = 2,
+    Severe = 3,
+    Extreme = 4,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Alert {
+    pub id: String,
+    pub event: String,
+    pub headline: String,
+    pub description: String,
+    pub instruction: Option<String>,
+    pub severity: AlertSeverity,
+    pub onset: i64,
+    /// Hazard end time (`None` when NWS sends `ends: null` -> "until further notice").
+    pub ends: Option<i64>,
+    /// Message expiration time (fallback pruning only, never shown as hazard end).
+    pub message_expires: i64,
+    pub area: String,
+    #[serde(default)]
+    pub references: Vec<String>,
+}
+
+impl Alert {
+    pub fn is_expired(&self, now_ts: i64) -> bool {
+        match self.ends {
+            Some(e) => now_ts > e,
+            None => now_ts > self.message_expires,
+        }
+    }
+
+    pub fn is_active_at(&self, ts: i64) -> bool {
+        if ts < self.onset {
+            return false;
+        }
+        match self.ends {
+            Some(e) => ts <= e,
+            None => ts <= self.message_expires.max(self.onset + 12 * 3600),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeatherBundle {
+    pub place: Place,
+    pub utc_offset_sec: i32,
+    pub fetched_at: i64,
+    pub model_summary: String,
+    #[serde(default)]
+    pub has_ensemble: bool,
+    #[serde(default)]
+    pub ensemble_members: u16,
+    #[serde(default)]
+    pub alerts_checked_at: Option<i64>,
+    #[serde(default = "default_true")]
+    pub alerts_ok: bool,
+    #[serde(default = "default_true")]
+    pub obs_ok: bool,
+    pub observation: Option<Observation>,
+    pub minutely_15: Vec<Min15Slot>,
+    pub hours: Vec<HourSlot>,
+    pub sun_events: Vec<SunEvent>,
+    pub alerts: Vec<Alert>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl WeatherBundle {
+    pub fn is_stale(&self, now_ts: i64) -> bool {
+        now_ts - self.fetched_at > 3600
+    }
+
+    /// True if every forecast hour in this cached bundle is already in the past.
+    pub fn is_expired(&self, now_ts: i64) -> bool {
+        self.hours.last().is_none_or(|last| last.ts + 3600 < now_ts)
+    }
+
+    pub fn slice_for_span(&self, now_ts: i64, span: Span) -> &[HourSlot] {
+        if self.hours.is_empty() {
+            return &[];
+        }
+        let start = self
+            .hours
+            .iter()
+            .position(|h| h.ts + 1800 >= now_ts)
+            .unwrap_or(self.hours.len().saturating_sub(1));
+        let end = (start + span.hours() + 1).min(self.hours.len());
+        &self.hours[start..end]
+    }
+
+    /// Next 90 minutes of upcoming 15-minute precip slots. Suppressed when stale.
+    pub fn imminent_precip(&self, now_ts: i64) -> Option<Vec<Min15Slot>> {
+        if self.is_stale(now_ts) {
+            return None;
+        }
+        let window: Vec<Min15Slot> = self
+            .minutely_15
+            .iter()
+            .filter(|s| s.ts + 900 > now_ts && s.ts <= now_ts + 90 * 60)
+            .take(6)
+            .cloned()
+            .collect();
+        if window.iter().any(|s| s.precip_mm >= 0.08) {
+            Some(window)
+        } else {
+            None
+        }
+    }
+
+    /// Unexpired alerts sorted by (currently active first, severity desc, onset asc).
+    pub fn valid_alerts(&self, now_ts: i64) -> Vec<&Alert> {
+        let mut list: Vec<&Alert> = self.alerts.iter().filter(|a| !a.is_expired(now_ts)).collect();
+        list.sort_by(|a, b| {
+            let a_now = a.is_active_at(now_ts);
+            let b_now = b.is_active_at(now_ts);
+            b_now
+                .cmp(&a_now)
+                .then_with(|| b.severity.cmp(&a.severity))
+                .then_with(|| a.onset.cmp(&b.onset))
+        });
+        list
+    }
+
+    pub fn active_alerts_at(&self, ts: i64, now_ts: i64) -> Vec<&Alert> {
+        self.alerts
+            .iter()
+            .filter(|a| !a.is_expired(now_ts) && a.is_active_at(ts))
+            .collect()
+    }
+
+    pub fn next_change_summary(&self, now_ts: i64, units: Units) -> String {
+        if self.is_expired(now_ts) {
+            return "Forecast expired — reconnect to refresh".into();
+        }
+        let slice = self.slice_for_span(now_ts, Span::Days2);
+        if slice.is_empty() {
+            return "No forecast loaded".into();
+        }
+
+        // 1. Imminent 15-min precipitation (only when fresh)
+        if let Some(m15) = self.imminent_precip(now_ts) {
+            let dominant = dominant_kind(m15.iter().filter(|s| s.precip_mm >= 0.08).map(|s| s.precip_kind));
+            let kind = dominant.noun();
+            let now_wet = m15.first().is_some_and(|s| s.precip_mm >= 0.08);
+            if now_wet {
+                if let Some(dry) = slice.iter().skip(1).find(|h| h.precip_mm < 0.1) {
+                    return format!(
+                        "{kind} easing around {}",
+                        format_hhmm(dry.ts, self.utc_offset_sec)
+                    );
+                }
+                return format!("{kind} continuing through today");
+            } else if let Some(first) = m15.iter().find(|s| s.precip_mm >= 0.08) {
+                let mins = ((first.ts - now_ts).max(5) / 60).max(5);
+                return format!("{kind} starting in about {mins} min");
+            }
+        }
+
+        // 2. Elevated wildfire smoke (AQI >= 100)
+        if let Some(aqi) = slice[0].aqi_us
+            && aqi >= 100
+        {
+            return format!("Smoke haze, AQI {aqi} ({})", aqi_category(aqi));
+        }
+
+        // 3. Hourly precipitation in next 24h (honoring Freezing / Snow / Rain)
+        let now_wet = slice[0].precip_mm >= 0.15;
+        if now_wet {
+            let kind = slice[0].precip_kind.noun();
+            if let Some(dry) = slice.iter().skip(1).take(24).find(|h| h.precip_mm < 0.1) {
+                return format!(
+                    "{kind} tapering around {}",
+                    format_hhmm(dry.ts, self.utc_offset_sec)
+                );
+            }
+            return format!("Steady {} for the next day", kind.to_lowercase());
+        } else if let Some(wet) = slice
+            .iter()
+            .skip(1)
+            .take(24)
+            .find(|h| h.precip_mm >= 0.2 || h.precip_p90_mm >= 0.8)
+        {
+            let kind = wet.precip_kind.noun();
+            let time = format_hhmm(wet.ts, self.utc_offset_sec);
+            if wet.precip_mm < 0.15 {
+                return format!("Chance of {} around {time}", kind.to_lowercase());
+            }
+            return format!("{kind} from about {time}");
+        }
+
+        // 4. Freezing crossing or next dry stretch
+        let freezing_cross = slice
+            .windows(2)
+            .take(18)
+            .find(|w| w[0].temp_c > 0.0 && w[1].temp_c <= 0.0);
+        if let Some(w) = freezing_cross {
+            return format!(
+                "Drops below freezing around {}",
+                format_hhmm(w[1].ts, self.utc_offset_sec)
+            );
+        }
+
+        if let Some(wet_later) = self
+            .slice_for_span(now_ts, Span::Days10)
+            .iter()
+            .find(|h| h.precip_mm >= 0.3)
+        {
+            let days = local_day_index(wet_later.ts, self.utc_offset_sec)
+                - local_day_index(now_ts, self.utc_offset_sec);
+            if days >= 2 {
+                let dt = crate::time::to_local(wet_later.ts, self.utc_offset_sec);
+                return format!("Dry until {}", weekday_short(dt.weekday));
+            }
+        }
+
+        let hi = slice
+            .iter()
+            .take(24)
+            .map(|h| h.temp_c)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let lo = slice
+            .iter()
+            .take(24)
+            .map(|h| h.temp_c)
+            .fold(f64::INFINITY, f64::min);
+        format!(
+            "Dry next 24 h, {:.0}° to {:.0}{}",
+            units.temp(lo),
+            units.temp(hi),
+            units.temp_unit()
+        )
+    }
+}
+
+fn dominant_kind(kinds: impl Iterator<Item = PrecipKind>) -> PrecipKind {
+    let mut best = PrecipKind::Rain;
+    for k in kinds {
+        match k {
+            PrecipKind::Freezing => return PrecipKind::Freezing,
+            PrecipKind::Mixed => best = PrecipKind::Mixed,
+            PrecipKind::Snow if best != PrecipKind::Mixed => best = PrecipKind::Snow,
+            _ => {}
+        }
+    }
+    best
+}
+
+pub fn format_honest_temp(mid_c: f64, lo_c: f64, hi_c: f64, units: Units, force_range: bool) -> String {
+    let spread = units.temp_spread((hi_c - lo_c).abs());
+    let threshold = if units.metric { 2.2 } else { 4.0 };
+    if force_range || spread >= threshold {
+        let lo = units.temp(lo_c).round() as i32;
+        let hi = units.temp(hi_c).round() as i32;
+        if lo == hi {
+            format!("{lo}°")
+        } else {
+            format!("{lo}–{hi}°")
+        }
+    } else {
+        format!("{}°", units.temp(mid_c).round() as i32)
+    }
+}
+
+pub fn deg_to_cardinal(deg: u16) -> &'static str {
+    const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let idx = (((deg % 360) as f64 + 22.5) / 45.0) as usize % 8;
+    DIRS[idx]
+}
+
+pub fn aqi_category(aqi: u16) -> &'static str {
+    match aqi {
+        0..=50 => "Good",
+        51..=100 => "Moderate",
+        101..=150 => "Sensitive",
+        151..=200 => "Unhealthy",
+        201..=300 => "Very unhealthy",
+        _ => "Hazardous",
+    }
+}
+
+pub fn classify_precip_kind(
+    code: u8,
+    temp_c: f64,
+    snow_cm: f64,
+    precip_mm: f64,
+    precip_p90_mm: f64,
+) -> PrecipKind {
+    // Explicit freezing rain / drizzle hazard ALWAYS wins
+    if matches!(code, 56 | 57 | 66 | 67) {
+        return PrecipKind::Freezing;
+    }
+    let has_any = precip_mm >= 0.05 || precip_p90_mm >= 0.1 || snow_cm > 0.005 || code >= 51;
+    if !has_any {
+        return PrecipKind::None;
+    }
+    if snow_cm > 0.01 || matches!(code, 71 | 73 | 75 | 77 | 85 | 86) {
+        return if temp_c > 1.8 && precip_mm > snow_cm * 1.5 {
+            PrecipKind::Mixed
+        } else {
+            PrecipKind::Snow
+        };
+    }
+    if temp_c <= 0.5 {
+        PrecipKind::Snow
+    } else if temp_c <= 1.8 && snow_cm > 0.002 {
+        PrecipKind::Mixed
+    } else {
+        PrecipKind::Rain
+    }
+}
+
+pub fn wmo_word(code: u8, kind: PrecipKind) -> &'static str {
+    match code {
+        0 => "Clear",
+        1 => "Fair",
+        2 => "Partly",
+        3 => "Overcast",
+        45 | 48 => "Fog",
+        51 | 53 | 55 => "Drizzle",
+        56 | 57 => "Freezing",
+        61 => "Light rain",
+        63 => "Rain",
+        65 => "Heavy rain",
+        66 | 67 => "Freezing",
+        71 => "Light snow",
+        73 => "Snow",
+        75 => "Heavy snow",
+        77 => "Snow grains",
+        80..=82 => match kind {
+            PrecipKind::Snow => "Snow shwr",
+            PrecipKind::Freezing => "Freezing",
+            _ => "Showers",
+        },
+        85 | 86 => "Snow shwr",
+        95 => "Storm",
+        96 | 99 => "Severe",
+        _ => match kind {
+            PrecipKind::Freezing => "Freezing",
+            PrecipKind::Snow => "Snow",
+            PrecipKind::Mixed => "Mix",
+            PrecipKind::Rain => "Rain",
+            PrecipKind::None => "Cloudy",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn honest_temp_switches_to_range_on_wide_spread() {
+        let us = Units { metric: false };
+        assert_eq!(format_honest_temp(0.0, -0.5, 0.5, us, false), "32°");
+        assert_eq!(format_honest_temp(0.0, -3.0, 2.0, us, false), "27–36°");
+    }
+
+    #[test]
+    fn freezing_rain_is_never_snow_and_cold_hollow_is_snow() {
+        assert_eq!(
+            classify_precip_kind(66, -1.0, 0.0, 1.2, 2.0),
+            PrecipKind::Freezing
+        );
+        assert_eq!(classify_precip_kind(3, -8.0, 0.0, 0.0, 0.9), PrecipKind::Snow);
+        assert_eq!(classify_precip_kind(61, 6.0, 0.0, 1.0, 1.5), PrecipKind::Rain);
+    }
+
+    #[test]
+    fn us_bounds_include_spokane_and_guam_exclude_toronto_and_cancun() {
+        assert!(Place::spokane().is_us());
+        let guam = Place {
+            id: "g".into(),
+            name: "Guam".into(),
+            region: "GU".into(),
+            lat: 13.44,
+            lon: 144.79,
+            elevation_ft: None,
+            is_gps: false,
+        };
+        let cancun = Place {
+            id: "c".into(),
+            name: "Cancun".into(),
+            region: "MX".into(),
+            lat: 21.16,
+            lon: -86.85,
+            elevation_ft: None,
+            is_gps: false,
+        };
+        assert!(guam.is_us());
+        assert!(!cancun.is_us());
+    }
+
+    #[test]
+    fn cardinal_directions() {
+        assert_eq!(deg_to_cardinal(0), "N");
+        assert_eq!(deg_to_cardinal(225), "SW");
+        assert_eq!(deg_to_cardinal(350), "N");
+    }
+}

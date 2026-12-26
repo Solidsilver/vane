@@ -1,0 +1,6 @@
+[Unit]
+Description=Check NWS weather alerts for Linux Weather
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/linux-weather --check-alerts

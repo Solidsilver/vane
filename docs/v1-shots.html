@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Linux Weather V1 — Headless Phosh Screenshots</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    font-family: var(--font-sans, Inter, -apple-system, BlinkMacSystemFont, sans-serif);
+    color: var(--foreground, #e5e7eb);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .grid { grid-template-columns: repeat(2, 1fr); }
+  }
+  figure {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  img {
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 12px;
+    border: 1px solid var(--border, rgba(127,127,127,0.28));
+  }
+  figcaption {
+    font-size: 12px;
+    color: var(--muted-foreground, #9ca3af);
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+<div class="grid">
+  <figure>
+    <img src="../target/look/spokane-snow-dark.png" alt="Spokane snow dark">
+    <figcaption>12 h snow (OLED dark)</figcaption>
+  </figure>
+  <figure>
+    <img src="../target/look/spokane-snow-light.png" alt="Spokane snow light">
+    <figcaption>12 h snow (Light)</figcaption>
+  </figure>
+  <figure>
+    <img src="../target/look/spokane-10d-dark.png" alt="Spokane 10 day spread">
+    <figcaption>10-day ensemble spread</figcaption>
+  </figure>
+  <figure>
+    <img src="../target/look/spokane-smoke-aqi.png" alt="Spokane wildfire smoke AQI">
+    <figcaption>Wildfire smoke (AQI lane)</figcaption>
+  </figure>
+</div>
+</body>
+</html>

@@ -1,0 +1,206 @@
+/* Pure black OLED dark mode, crisp cool-paper light mode — matching Lune & OnePlus 6T. */
+window.black {
+  --window-bg-color: #000000;
+  --window-fg-color: #f2f1ec;
+  --card-bg-color: #1c1c1f;
+  --dialog-bg-color: #1f1f22;
+  background: #000000;
+  color: #f2f1ec;
+}
+/* Do NOT set `background` directly on `dialog` (that paints the full-window scrim!). */
+window.black dialog {
+  --dialog-bg-color: #1f1f22;
+  --card-bg-color: #2b2b2f;
+}
+
+window.paper {
+  --window-bg-color: #ebf0f4;
+  --window-fg-color: #101c27;
+  --card-bg-color: #ffffff;
+  --dialog-bg-color: #f4f7f9;
+  background: #ebf0f4;
+  color: #101c27;
+}
+window.paper dialog {
+  --dialog-bg-color: #f4f7f9;
+  --card-bg-color: #ffffff;
+}
+
+/* Header */
+.weather-header {
+  padding: 8px 14px 4px 14px;
+}
+.hero-temp {
+  font-family: "Sofia Sans Extra Condensed", "Adwaita Sans", sans-serif;
+  font-size: 74px;
+  font-weight: 500;
+  line-height: 0.88;
+  letter-spacing: -0.02em;
+}
+.hero-temp.range {
+  font-size: 52px;
+}
+.time-label {
+  font-size: 13px;
+  font-weight: 600;
+  opacity: 0.82;
+  font-variant-numeric: tabular-nums;
+}
+.summary-label {
+  font-size: 15px;
+  font-weight: 600;
+}
+.meta-label {
+  font-size: 12.5px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+/* All interactive touch targets >= 44px (#24) */
+button.now-pill {
+  min-height: 44px;
+  min-width: 52px;
+  padding: 0 12px;
+  border-radius: 99px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.black button.now-pill { background: #2c2c32; color: #f2f1ec; }
+.paper button.now-pill { background: #cdd9e3; color: #101c27; }
+
+button.alert-pill {
+  min-height: 44px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border-left: 3px solid #e67e22;
+}
+.black button.alert-pill { background: #2b1a0c; color: #f8be82; }
+.paper button.alert-pill { background: #fae5d0; color: #7e3700; }
+
+button.touch-icon {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.offline-bar {
+  padding: 4px 8px 4px 12px;
+  margin: 0 14px 4px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+}
+.black .offline-bar { background: #222226; color: #d6d5cf; }
+.paper .offline-bar { background: #d6e0e8; color: #1d2c3a; }
+
+/* 5-lane reading switcher using real ToggleButtons (#26) */
+.readings-bar {
+  margin: 4px 14px 6px 14px;
+  border-radius: 12px;
+  padding: 3px;
+}
+.black .readings-bar { background: #141417; }
+.paper .readings-bar { background: #d6e0e8; }
+
+togglebutton.reading-btn {
+  min-height: 46px;
+  padding: 4px 3px;
+  border-radius: 9px;
+  background: transparent;
+  box-shadow: none;
+}
+.black togglebutton.reading-btn:checked { background: #2e2e35; }
+.paper togglebutton.reading-btn:checked { background: #ffffff; }
+.reading-title {
+  font-size: 10.5px;
+  opacity: 0.78;
+}
+.reading-value {
+  font-family: "Sofia Sans Extra Condensed", "Adwaita Sans", sans-serif;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+}
+/* High-contrast AQI warning in both dark (>6:1) and light (>5.5:1) (#23) */
+.black .reading-value.aqi-warn { color: #f7a64f; }
+.paper .reading-value.aqi-warn { color: #9a3f00; }
+
+/* Conditional 90-min precip micro bar */
+.imminent-box {
+  margin: 0 14px 4px 14px;
+  padding: 6px 10px;
+  border-radius: 10px;
+}
+.black .imminent-box { background: #12151a; }
+.paper .imminent-box { background: #dce6ee; }
+
+/* Bottom dock matching Lune */
+.dock {
+  margin: 6px 8px 10px 8px;
+}
+button.place-btn {
+  min-height: 50px;
+  padding: 0 9px;
+  border-radius: 14px;
+}
+.black button.place-btn { background: #1c1c20; }
+.paper button.place-btn { background: #d4dee7; }
+.place-name {
+  font-size: 14px;
+  font-weight: 600;
+}
+.place-sub {
+  font-size: 11px;
+  opacity: 0.76;
+  font-variant-numeric: tabular-nums;
+}
+
+.dock toggle-group {
+  border-radius: 14px;
+  padding: 2px;
+}
+.dock toggle-group toggle {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 2px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.black .dock toggle-group { background: #1c1c20; }
+.paper .dock toggle-group { background: #d4dee7; }
+
+button.radar-btn {
+  min-width: 46px;
+  min-height: 50px;
+  padding: 0 8px;
+  border-radius: 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.black button.radar-btn { background: #1c1c20; }
+.paper button.radar-btn { background: #d4dee7; }
+
+/* Sheets */
+.sheet-content {
+  padding: 8px 14px 20px 14px;
+}
+.alert-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border-left: 3px solid #e67e22;
+}
+.black .alert-card { background: #26262b; }
+.paper .alert-card { background: #ffffff; }
+
+.radar-controls {
+  padding: 10px 14px 10px 14px;
+}
+.radar-time-label {
+  font-family: "Sofia Sans Extra Condensed", "Adwaita Sans", sans-serif;
+  font-size: 22px;
+  font-weight: 600;
+  min-width: 44px;
+  font-variant-numeric: tabular-nums;
+}

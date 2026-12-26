@@ -1,0 +1,23 @@
+#!/bin/sh
+# Lints, unit tests, and headless Phosh screenshots (in target/look).
+set -eu
+cd "$(dirname "$0")"
+sh cargo.sh fmt --all --check
+sh cargo.sh clippy --workspace --all-targets --all-features -- -D warnings
+sh cargo.sh test --workspace --release
+sh cargo.sh build --release -p linux-weather --features look --target-dir target/look-build
+rm -rf target/look; mkdir -p target/look
+docker run --rm --security-opt seccomp=unconfined \
+  -v "$PWD/test:/test:ro" \
+  -v "$PWD/pkg/fonts:/fonts:ro" \
+  -v "$PWD/target/look:/look" \
+  -v "$PWD/target/look-build/release/linux-weather:/tmp/linux-weather:ro" \
+  phosh-build sh -c '
+apk add --no-progress grim adwaita-icon-theme py3-gobject3 font-droid >/dev/null 2>&1 || exit 1
+export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home XDG_CONFIG_HOME=/tmp/home/config XDG_DATA_HOME=/tmp/home/data GSETTINGS_BACKEND=keyfile NO_AT_BRIDGE=1
+export WLR_BACKENDS=headless WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 GSK_RENDERER=cairo
+mkdir -p $HOME/config/gtk-4.0 $HOME/data
+printf "[Settings]\ngtk-decoration-layout=:\ngtk-font-name=Adwaita Sans 11\n" > $HOME/config/gtk-4.0/settings.ini
+mkdir -p -m 700 $XDG_RUNTIME_DIR
+timeout 240 dbus-run-session -- phoc -C /test/phoc.ini -E "sh -c \"python3 -B /test/run.py > /tmp/out 2>&1\"" >/tmp/phoc.log 2>&1
+cat /tmp/out; tail -1 /tmp/out | grep -qx PASSED'

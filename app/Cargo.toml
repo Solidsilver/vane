@@ -1,0 +1,22 @@
+[package]
+name = "linux-weather"
+version = "0.1.0"
+edition = "2024"
+description = "A tool-grade weather instrument for Linux phones and desktops"
+
+[dependencies]
+weather-core = { path = "../core" }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_10"] }
+pango = { version = "0.22", features = ["v1_56"] }
+pangocairo = "0.22"
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+# Deterministic Spokane fixtures for headless Phosh screenshot checks in test.sh
+look = []
+
+[build-dependencies]
+glib-build-tools = "0.22"

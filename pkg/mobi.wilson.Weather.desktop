@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Weather
+Comment=Tool-grade weather instrument for Linux phones and desktops
+Exec=linux-weather
+Icon=mobi.wilson.Weather
+Terminal=false
+Categories=Utility;Science;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

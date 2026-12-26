@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically check NWS weather alerts (every 15 minutes; catches up on resume)
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=2m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
