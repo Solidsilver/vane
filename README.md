@@ -1,8 +1,10 @@
-<img src="pkg/mobi.wilson.Vane.svg" width="64" height="64" alt="">
+<img src="pkg/io.github.solidsilver.Vane.svg" width="64" height="64" alt="">
 
 # Vane
 
-A tool-grade weather instrument for Linux phones and desktops, built first for the OnePlus 6T on Nura (Phosh).
+A tool-grade weather instrument for Linux phones and desktops, built first for a OnePlus 6T running Phosh.
+
+![Vane on a phone: the main page, the map with precipitation and wind, and the layers menu (sample data)](docs/screenshots.png)
 
 One continuous time strip from now to day ten — vertical on phones, horizontal on wide windows — paired with a multi-layer offline-basemap weather map, built with Rust, GTK4, libadwaita, and custom Cairo/GSK drawing:
 
@@ -21,12 +23,56 @@ One continuous time strip from now to day ten — vertical on phones, horizontal
 | [tools](tools/build_basemap.py) | Rebuilds the bundled offline vector map (`core/data/basemap.bin`) |
 | [design](design) | Interactive UI mockups and Vane icon explorations |
 
-## Build and install
+## Build and run
 
-Needs Docker with the ARM64 `wilson-rust` and `phosh-build` images from `op6t-nura`.
+You need Linux with Rust 1.92 or later, GTK 4.16, libadwaita 1.10, Pango 1.56, SQLite, CMake, and a C compiler.
 
 ```sh
-sh test.sh                # fmt, clippy -D warnings, 31 unit tests, 23 headless Phosh screenshots + leak check
-sh build.sh               # release ARM64 binary: target/phone/release/vane
-sh install.sh [address]   # installs vane, icon, desktop entry, font, and systemd alert timer to ~/.local on wilson
+# Alpine or postmarketOS
+sudo apk add rust cargo cmake pkgconf gtk4.0-dev libadwaita-dev sqlite-dev
+# Fedora
+sudo dnf install rust cargo cmake gcc gtk4-devel libadwaita-devel sqlite-devel
+# Arch
+sudo pacman -S rust cmake pkgconf gtk4 libadwaita sqlite
+
+cargo build --release
+WEATHER_FONTS=pkg/fonts target/release/vane   # try it
+bash install.sh                               # or install it for your user, in ~/.local
 ```
+
+`install.sh` also turns on a systemd user timer that checks for US weather alerts every 15 minutes. Without systemd the app works, but alerts only show while it is open.
+
+### On a phone, from another computer
+
+With Docker, no other packages are needed. The first run builds an Alpine image, which takes a while.
+
+```sh
+sh build.sh                    # target/phone/release/vane, for Alpine-based systems such as postmarketOS
+bash install.sh user@phone     # copies it over SSH
+```
+
+The build is for the CPU type of the computer. For an ARM64 phone, build on an ARM64 computer or set `VANE_PLATFORM=linux/arm64`.
+
+### Checks
+
+`sh test.sh` runs the linters, the unit tests, and the app itself inside a headless Phosh compositor, and leaves screenshots in `target/look`. It needs Docker.
+
+## Privacy
+
+Vane has no accounts, no analytics, and no server of its own. To get weather it sends these to the services in [CREDITS.md](CREDITS.md):
+
+- **Your places**, to Open-Meteo and, in the US, the National Weather Service. GPS is off until you turn it on, and is rounded to about 1 km before it is stored or sent.
+- **The area the map shows**, to Open-Meteo, NOAA, and the Iowa Environmental Mesonet.
+- **What you type in the place search**, to Open-Meteo.
+
+Places and downloaded weather stay in `~/.config/vane` and `~/.local/share/vane`, which only your user can open. Turning GPS off deletes the stored location and the downloads that could reveal it.
+
+## How it was made
+
+Vane was built largely with AI coding tools, mostly Claude Code. A person chose what to build, directed the design, and tried it on a real phone. Most of the code, tests, and docs were written by the tools.
+
+## License
+
+Vane is free software under the [GNU General Public License](LICENSE), version 3 or (at your option) any later version. It comes with no warranty.
+
+The bundled font and map data, the weather services, and the libraries have their own terms. See [CREDITS.md](CREDITS.md). Open-Meteo's free service, which Vane uses, is for non-commercial use only.

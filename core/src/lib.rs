@@ -119,6 +119,8 @@ pub struct AlertCheck {
     pub unseen: Vec<(Place, Alert)>,
     /// Places NWS did not answer for. These are unknown, not clear.
     pub failed: Vec<(Place, String)>,
+    /// Places outside the area NWS covers. Nobody checks these for alerts.
+    pub uncovered: Vec<Place>,
 }
 
 /// Checks NWS alerts of at least `min_severity` for the US places, four at a time.
@@ -132,8 +134,11 @@ fn check_alerts_with(
     min_severity: AlertSeverity,
     fetch: impl Fn(&Place) -> Result<Vec<Alert>, String> + Sync,
 ) -> AlertCheck {
-    let us: Vec<&Place> = places.iter().filter(|p| p.is_us()).collect();
-    let mut check = AlertCheck::default();
+    let (us, other): (Vec<&Place>, Vec<&Place>) = places.iter().partition(|p| p.is_us());
+    let mut check = AlertCheck {
+        uncovered: other.into_iter().cloned().collect(),
+        ..Default::default()
+    };
     let mut this_pass = std::collections::HashSet::new();
     for group in us.chunks(4) {
         let results: Vec<_> = std::thread::scope(|s| {
@@ -146,6 +151,10 @@ fn check_alerts_with(
         for (place, result) in group.iter().copied().zip(results) {
             let alerts = match result {
                 Ok(a) => a,
+                Err(e) if e == nws::NOT_COVERED => {
+                    check.uncovered.push(place.clone());
+                    continue;
+                }
                 Err(e) => {
                     check.failed.push((place.clone(), e));
                     continue;
@@ -180,18 +189,26 @@ mod tests {
             id: id.into(),
             ..Place::spokane()
         };
-        let places: Vec<Place> = ["a", "b", "c", "d", "down", "f"].map(place).into();
+        let mut places: Vec<Place> = ["a", "b", "c", "d", "down", "f", "border"].map(place).into();
+        places.push(Place {
+            country: Some("CA".into()),
+            ..place("toronto")
+        });
         let alert = sample::spokane_snow().alerts[0].clone();
         let run = || {
             check_alerts_with(&places, &cache, AlertSeverity::Moderate, |p| {
                 match p.id.as_str() {
                     "down" => Err("offline".into()),
+                    "border" => Err(nws::NOT_COVERED.into()),
+                    "toronto" => panic!("not asked"),
                     _ => Ok(vec![alert.clone()]),
                 }
             })
         };
         let first = run();
         assert_eq!(first.failed.len(), 1);
+        let ids: Vec<&str> = first.uncovered.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["toronto", "border"], "no retry, and no all-clear");
         assert_eq!(first.failed[0].0.id, "down");
         assert_eq!(first.unseen.len(), 1, "one alert over five places notifies once");
         assert!(cache.get_place_alerts(&places[5]).is_some() && cache.get_place_alerts(&places[4]).is_none());

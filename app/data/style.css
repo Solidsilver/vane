@@ -1,4 +1,4 @@
-/* Pure black OLED dark mode, crisp cool-paper light mode — matching Lune & OnePlus 6T. */
+/* Pure black OLED dark mode, crisp cool-paper light mode. */
 window.black {
   --window-bg-color: #000000;
   --window-fg-color: #f2f1ec;
@@ -132,7 +132,7 @@ button.reading-btn {
 .black .imminent-box { background: #12151a; }
 .paper .imminent-box { background: #dce6ee; }
 
-/* Bottom dock matching Lune */
+/* Bottom dock */
 .dock {
   margin: 6px 8px 10px 8px;
 }
@@ -269,6 +269,7 @@ button.map-retry {
 .map-caption {
   font-size: 13.5px;
 }
+.credits { font-size: 12px; opacity: 0.8; }
 .map-credit {
   margin-top: 4px;
   font-size: 11px;

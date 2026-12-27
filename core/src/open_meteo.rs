@@ -10,6 +10,7 @@ const USER_AGENT: &str = "Vane/0.1 (+https://github.com/solidsilver/vane)";
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
+        .https_only(true)
         .user_agent(USER_AGENT)
         .build()
         .into()
@@ -487,6 +488,7 @@ pub fn search_places(query: &str) -> Result<Vec<Place>, String> {
                 lon,
                 elevation_ft: elev,
                 is_gps: false,
+                country: (!country_code.is_empty()).then(|| country_code.to_string()),
             });
         }
     }

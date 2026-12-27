@@ -1,6 +1,9 @@
 //! Atomic persistent settings in ~/.config/vane/settings.json.
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use weather_core::cache::{home_path, private_dir};
 use weather_core::model::{BandWidth, Lane, Place, Span, Units};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,19 +37,15 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn path() -> PathBuf {
-        if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(cfg).join("vane/settings.json");
-        }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        home.join(".config/vane/settings.json")
+    /// `None` without a home folder, and then nothing is saved.
+    fn path() -> Option<PathBuf> {
+        home_path("XDG_CONFIG_HOME", ".config").map(|p| p.join("vane/settings.json"))
     }
 
     pub fn load() -> Self {
-        let path = Self::path();
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(path) = Self::path()
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
             match serde_json::from_str::<Settings>(&text) {
                 Ok(mut parsed) => {
                     if parsed.places.is_empty() {
@@ -67,18 +66,33 @@ impl Settings {
         Self::default()
     }
 
-    /// Atomic write (temp file + rename) so sudden suspend or crash never corrupts settings (#14).
     pub fn save(&self) {
-        let path = Self::path();
+        let saved = match Self::path() {
+            Some(path) => self.write(&path),
+            None => Err(std::io::Error::other("no home folder")),
+        };
+        if let Err(e) = saved {
+            eprintln!("settings not saved: {e}");
+        }
+    }
+
+    /// Atomic write (temp file + rename) so sudden suspend or crash never corrupts settings (#14). The file
+    /// lists saved places, so only this user can read it.
+    fn write(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            private_dir(parent)?;
         }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
-        }
+        let tmp = path.with_extension("json.tmp");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
     }
 
     pub fn active_place(&self) -> Place {

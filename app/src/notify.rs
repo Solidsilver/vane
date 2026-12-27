@@ -9,11 +9,31 @@ pub fn send_alert_notification(place: &Place, alert: &Alert) -> Result<(), Strin
         .map_err(|e| format!("session bus: {e}"))?;
 
     let summary = format!("{} — {}", alert.event, place.display_title());
-    let body = if !alert.headline.is_empty() {
-        alert.headline.clone()
+    let text = if alert.headline.is_empty() {
+        &alert.description
     } else {
-        alert.description.chars().take(180).collect()
+        &alert.headline
     };
+    let mut body: String = text.chars().take(300).collect();
+    // Servers that read markup would take "<" or "&" in the text for it
+    let reads_markup = conn
+        .call_sync(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "GetCapabilities",
+            None,
+            None,
+            gio::DBusCallFlags::NONE,
+            4000,
+            gio::Cancellable::NONE,
+        )
+        .ok()
+        .and_then(|v| v.child_value(0).get::<Vec<String>>())
+        .is_some_and(|caps| caps.iter().any(|c| c == "body-markup"));
+    if reads_markup {
+        body = gtk::glib::markup_escape_text(&body).into();
+    }
 
     let urgency: u8 = match alert.severity {
         AlertSeverity::Extreme | AlertSeverity::Severe => 2, // Critical
@@ -22,14 +42,14 @@ pub fn send_alert_notification(place: &Place, alert: &Alert) -> Result<(), Strin
     };
     let mut hints: HashMap<&str, gtk::glib::Variant> = HashMap::new();
     hints.insert("urgency", urgency.to_variant());
-    hints.insert("desktop-entry", "mobi.wilson.Vane".to_variant());
+    hints.insert("desktop-entry", crate::APP_ID.to_variant());
     hints.insert("category", "weather.alert".to_variant());
 
     let actions: Vec<&str> = Vec::new();
     let args = (
         "Vane",
         0u32,
-        "mobi.wilson.Vane",
+        crate::APP_ID,
         summary.as_str(),
         body.as_str(),
         actions,

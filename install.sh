@@ -1,15 +1,24 @@
-#!/bin/sh
-# Copies the built Vane app and user alert timer to the phone, for its user only. No root needed.
+#!/usr/bin/env bash
+# Installs the built Vane app and its alert timer for one user. No root needed.
 # Everything is checked before anything is replaced, and a failed install puts the old files back.
-# install.sh [address]
+#   install.sh              on this computer, from "cargo build --release"
+#   install.sh user@phone   on a phone over SSH, from "sh build.sh"
 set -euo pipefail
 cd "$(dirname "$0")"
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C target/phone/release vane -C ../../../pkg . |
-ssh -o ConnectTimeout=10 -o BatchMode=yes -o HostKeyAlias=wilson "user@${1:-wilson}" 'set -eu
+if [ $# -gt 0 ]; then
+  from=target/phone/release
+  run=(ssh -o ConnectTimeout=10 "$1")
+else
+  from=target/release
+  run=(sh -c)
+fi
+[ -x "$from/vane" ] || { echo "$from/vane is missing. Build it first." >&2; exit 1; }
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$from" vane -C "$PWD/pkg" . |
+"${run[@]}" 'set -eu
 bin=$HOME/.local/bin
 share=$HOME/.local/share
 systemd=$HOME/.config/systemd/user
-mkdir -p "$bin" "$share/applications" "$share/icons/hicolor/scalable/apps" "$share/vane/fonts" "$systemd"
+mkdir -p "$bin" "$share/applications" "$share/metainfo" "$share/icons/hicolor/scalable/apps" "$share/vane/fonts" "$systemd"
 stage=$(mktemp -d "$bin/.vane.XXXXXX")
 trap "rm -rf \"$stage\"" EXIT
 trap "exit 1" HUP INT TERM
@@ -17,14 +26,15 @@ mkdir "$stage/new" "$stage/old"
 tar -C "$stage/new" -xf -
 cd "$stage/new"
 chmod 755 vane
-sed -i "s|^Exec=.*|Exec=$bin/vane|" mobi.wilson.Vane.desktop
+sed -i "s|^Exec=.*|Exec=$bin/vane|" io.github.solidsilver.Vane.desktop
 
 # One line per file: where it is staged, then where it goes. The app comes last.
-files="mobi.wilson.Vane.svg $share/icons/hicolor/scalable/apps/mobi.wilson.Vane.svg"
+files="io.github.solidsilver.Vane.svg $share/icons/hicolor/scalable/apps/io.github.solidsilver.Vane.svg"
 for f in fonts/*; do files="$files
 $f $share/vane/$f"; done
 files="$files
-mobi.wilson.Vane.desktop $share/applications/mobi.wilson.Vane.desktop
+io.github.solidsilver.Vane.desktop $share/applications/io.github.solidsilver.Vane.desktop
+io.github.solidsilver.Vane.metainfo.xml $share/metainfo/io.github.solidsilver.Vane.metainfo.xml
 vane-alerts.service $systemd/vane-alerts.service
 vane-alerts.timer $systemd/vane-alerts.timer
 vane $bin/vane"

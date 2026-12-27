@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gresources>
-  <gresource prefix="/mobi/wilson/Vane">
+  <gresource prefix="/io/github/solidsilver/Vane">
     <file>style.css</file>
     <file>icons/scalable/actions/map-layers-symbolic.svg</file>
   </gresource>

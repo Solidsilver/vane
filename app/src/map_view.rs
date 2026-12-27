@@ -906,7 +906,9 @@ impl MapView {
             .replace(Some(glib::timeout_add_seconds_local(5, move || {
                 match w.upgrade() {
                     Some(m) => {
-                        m.refresh();
+                        if !m.out_of_sight() {
+                            m.refresh();
+                        }
                         glib::ControlFlow::Continue
                     }
                     None => glib::ControlFlow::Break,
@@ -1261,12 +1263,13 @@ impl MapView {
             .credit()
             .into_iter()
             .chain([
-                "Forecast: Open-Meteo.com (CC BY 4.0)",
+                "Forecast: <a href=\"https://open-meteo.com/\">Open-Meteo.com</a> \
+                 (<a href=\"https://creativecommons.org/licenses/by/4.0/\">CC BY 4.0</a>), averaged between points",
                 "Alerts: NWS",
-                "Map: Natural Earth, US Census, GeoNames",
+                "Map: Natural Earth, US Census, <a href=\"https://www.geonames.org/\">GeoNames</a>",
             ])
             .collect();
-        self.ui.credit.set_label(&format!("{}.", credits.join(". ")));
+        self.ui.credit.set_markup(&format!("{}.", credits.join(". ")));
         self.ui.legend.set_visible(f != Fill::None);
         self.ui.about.set_visible(f == Fill::None);
         self.ui.legend.queue_draw();
@@ -1288,6 +1291,7 @@ impl MapView {
             self.toggle_play_off();
             return;
         }
+        self.touched.set(Instant::now());
         self.ui.play.set_icon_name("media-playback-pause-symbolic");
         self.ui.play.set_tooltip_text(Some("Pause"));
         self.looping.set(true);
@@ -1302,6 +1306,16 @@ impl MapView {
             let Some(m) = w.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            if m.touched.get().elapsed() >= REST {
+                // Left running, so stop at now rather than on some other hour
+                m.playing.take();
+                m.toggle_play_off();
+                m.ui.slider.set_value(NOW as f64);
+                return glib::ControlFlow::Break;
+            }
+            if m.out_of_sight() {
+                return glib::ControlFlow::Continue;
+            }
             let at = m.step.get();
             // Rest at now, and at the end before starting over
             let rest = if at == LAST {
@@ -1319,8 +1333,10 @@ impl MapView {
             // Wait for a frame rather than flash an empty, dry-looking map
             if m.fill.get() != Fill::Precip || next > NOW || m.frame_ready(next) {
                 m.hold.set(0);
-                m.touched.set(Instant::now());
+                // The slider counts as a touch, but this one is not the user's
+                let touched = m.touched.get();
                 m.ui.slider.set_value(next as f64);
+                m.touched.set(touched);
             }
             glib::ControlFlow::Continue
         });
@@ -1386,6 +1402,15 @@ impl MapView {
 
     fn model_at(&self, ts: i64) -> Option<Grid<Reading>> {
         self.model.borrow().value.as_ref()?.1.at_time(ts)
+    }
+
+    /// The screen is off or the window is hidden, so drawing and downloads can wait.
+    fn out_of_sight(&self) -> bool {
+        self.ui
+            .canvas
+            .root()
+            .and_downcast::<gtk::Window>()
+            .is_some_and(|w| w.is_suspended())
     }
 
     fn wind_on(&self) -> bool {
@@ -2046,8 +2071,13 @@ impl MapView {
             let from = deg_to_cardinal(r.from_deg.round() as u16 % 360);
             format!("{from} {:.0} {}", units.wind(r.wind_kmh), units.wind_unit())
         };
-        if self.ui.gusts_btn.is_active() || units.wind(r.gust_kmh) - units.wind(r.wind_kmh) >= 5.0 {
-            s += &format!(", gusts {:.0}", units.wind(r.gust_kmh));
+        let asked = self.ui.gusts_btn.is_active();
+        match r.gust_kmh {
+            Some(g) if asked || units.wind(g) - units.wind(r.wind_kmh) >= 5.0 => {
+                s += &format!(", gusts {:.0}", units.wind(g));
+            }
+            None if asked => s += ", gusts not reported",
+            _ => {}
         }
         Some(s)
     }

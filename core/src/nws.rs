@@ -11,9 +11,23 @@ const USER_AGENT: &str = "(Vane/0.1, https://github.com/solidsilver/vane)";
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
+        .https_only(true)
         .user_agent(USER_AGENT)
         .build()
         .into()
+}
+
+const API: &str = "https://api.weather.gov/";
+/// NWS answered that a place is outside the area it covers.
+pub const NOT_COVERED: &str = "Outside the area NWS covers";
+
+/// Safe to put in an address: station and alert ids come from replies.
+pub(crate) fn is_plain_id(id: &str) -> bool {
+    (1..=200).contains(&id.len())
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
 }
 
 /// Freshest measurement (<90 min) from the nearest 3 NWS stations. `Ok(None)` means the stations
@@ -28,7 +42,7 @@ pub fn fetch_observation(place: &Place, cache: Option<&Cache>) -> Result<Option<
     let mut answered = false;
     let mut error = None;
 
-    for (station_id, station_name) in stations.into_iter().take(3) {
+    for (station_id, station_name) in stations.into_iter().filter(|(id, _)| is_plain_id(id)).take(3) {
         let obs_url = format!("https://api.weather.gov/stations/{station_id}/observations/latest");
         let mut resp = match agent
             .get(&obs_url)
@@ -118,6 +132,7 @@ fn resolve_stations(
         .get("properties")
         .and_then(|p| p.get("observationStations"))
         .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with(API))
         .ok_or("nws observationStations missing")?;
 
     let stations_str = agent
@@ -137,7 +152,11 @@ fn resolve_stations(
             let Some(props) = f.get("properties") else {
                 continue;
             };
-            let Some(id) = props.get("stationIdentifier").and_then(|v| v.as_str()) else {
+            let Some(id) = props
+                .get("stationIdentifier")
+                .and_then(|v| v.as_str())
+                .filter(|id| is_plain_id(id))
+            else {
                 continue;
             };
             let name = props.get("name").and_then(|v| v.as_str()).unwrap_or(id);
@@ -165,7 +184,11 @@ pub fn fetch_active_alerts(place: &Place) -> Result<Vec<Alert>, String> {
         .get(&url)
         .header("Accept", "application/geo+json")
         .call()
-        .map_err(|e| friendly_http_error(&e))?;
+        .map_err(|e| match e {
+            // The address is always well formed, so this is about the point
+            ureq::Error::StatusCode(400) => NOT_COVERED.to_string(),
+            e => friendly_http_error(&e),
+        })?;
     let body = resp
         .body_mut()
         .read_to_string()
@@ -312,6 +335,14 @@ pub fn reflow_nws_text(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_cannot_change_the_address() {
+        assert!(is_plain_id("KGEG") && is_plain_id("urn:oid:2.49.0.1.840.0.8e.001.1"));
+        for bad in ["", "../points", "a/b", "a?b", "a%2fb", "a b", "a..b"] {
+            assert!(!is_plain_id(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn handles_null_ends_update_references_and_filters_test_status() {

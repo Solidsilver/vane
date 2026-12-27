@@ -2,6 +2,9 @@
 name = "weather-core"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.92"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Solidsilver/vane"
 description = "Weather data, ensemble uncertainty, caching, and map layers for Vane"
 
 [dependencies]

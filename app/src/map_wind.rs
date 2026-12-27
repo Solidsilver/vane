@@ -106,7 +106,7 @@ fn drift(at: &mut (f64, f64), field: &Grid<Reading>, dt: f64, pace: f64, gust: b
         let r = field.near_world(x, y)?;
         let (dx, dy) = heading(&r);
         let speed = if gust {
-            r.gust_kmh.max(r.wind_kmh)
+            r.gust_kmh.unwrap_or(0.0).max(r.wind_kmh)
         } else {
             r.wind_kmh
         };
@@ -279,7 +279,7 @@ impl Flow {
                 snap.restore();
             };
         let steady = |r: &Reading| (r.wind_kmh * px).max(9.0);
-        let gusty = |r: &Reading| (r.gust_kmh * px).max(steady(r));
+        let gusty = |r: &Reading| r.gust_kmh.map(|g| (g * px).max(steady(r)));
 
         if look.still {
             const GAP: f64 = 48.0;
@@ -294,11 +294,14 @@ impl Flow {
                     let Some(r) = field.near_world(wx, wy) else {
                         continue;
                     };
-                    if look.gusts && (!look.streaks || (col + row * 2) % 3 == 0) {
+                    if look.gusts
+                        && (!look.streaks || (col + row * 2) % 3 == 0)
+                        && let Some(len) = gusty(&r)
+                    {
                         let (dx, dy) = heading(&r);
-                        let ahead = gusty(&r) - steady(&r);
+                        let ahead = len - steady(&r);
                         let (gx, gy) = (x + dx * ahead - dy * 7.0, y + dy * ahead + dx * 7.0);
-                        mark(&sprites.gust, 6.0, gx, gy, &r, gusty(&r), 1.0);
+                        mark(&sprites.gust, 6.0, gx, gy, &r, len, 1.0);
                     }
                     if look.streaks {
                         mark(&sprites.arrow, 10.0, x, y, &r, steady(&r).max(14.0), 1.0);
@@ -322,9 +325,10 @@ impl Flow {
                 let Some(r) = field.near_world(g.x, g.y) else {
                     continue;
                 };
+                let Some(len) = gusty(&r) else { continue };
                 let (x, y) = v.to_screen_world(g.x, g.y);
                 let life = smooth(g.age / 0.45) * smooth((GUST_LIFE - g.age) / 0.8);
-                mark(&sprites.gust, 6.0, x, y, &r, gusty(&r), life);
+                mark(&sprites.gust, 6.0, x, y, &r, len, life);
             }
         }
     }
@@ -444,7 +448,7 @@ mod tests {
         let r = Reading {
             temp_c: 0.0,
             wind_kmh: kmh,
-            gust_kmh: kmh * 2.0,
+            gust_kmh: Some(kmh * 2.0),
             from_deg: 270.0,
             precip_mm: None,
             melt: 0.0,

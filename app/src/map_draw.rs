@@ -57,11 +57,19 @@ impl Fill {
         }
     }
 
+    /// Markup, with the links the sources ask for.
     pub fn credit(self) -> Option<&'static str> {
         match self {
-            Self::Precip => Some("Radar: NWS NEXRAD via Iowa Environmental Mesonet"),
-            Self::Clouds => Some("Satellite: NOAA GOES via Iowa Environmental Mesonet"),
-            Self::Smoke => Some("Smoke: NOAA Hazard Mapping System and CAMS"),
+            Self::Precip => Some(
+                "Radar: NOAA via <a href=\"https://mesonet.agron.iastate.edu/\">Iowa Environmental Mesonet</a>",
+            ),
+            Self::Clouds => Some(
+                "Satellite: NOAA via <a href=\"https://mesonet.agron.iastate.edu/\">Iowa Environmental Mesonet</a>",
+            ),
+            Self::Smoke => Some(
+                "Smoke: <a href=\"https://www.ospo.noaa.gov/products/land/hms.html\">NOAA</a> and \
+                 <a href=\"https://ads.atmosphere.copernicus.eu/\">CAMS</a>",
+            ),
             Self::None | Self::Temp | Self::Speed => None,
         }
     }
@@ -800,6 +808,8 @@ fn field<T: Blend>(
 fn coverage_edge(cr: &Context, v: &Viewport, b: &Bounds, p: &Palette) -> Result<(), cairo::Error> {
     let (x0, y0) = v.to_screen(b.n, b.w);
     let (x1, y1) = v.to_screen(b.s, b.e);
+    // Each side goes to its nearest copy of the world, so the date line can swap them
+    let x1 = if x1 < x0 { x1 + v.world() } else { x1 };
     cr.save()?;
     cr.set_fill_rule(cairo::FillRule::EvenOdd);
     cr.rectangle(0.0, 0.0, v.w, v.h);

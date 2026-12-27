@@ -10,9 +10,9 @@ pub struct Cache {
 
 impl Cache {
     pub fn open_default() -> Result<Self, String> {
-        let path = default_db_path();
+        let path = default_db_path().ok_or("no home folder for the cache")?;
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            private_dir(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         Self::open(&path)
     }
@@ -21,6 +21,9 @@ impl Cache {
         let conn = Connection::open(path).map_err(|e| format!("sqlite open: {e}"))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| format!("sqlite wal: {e}"))?;
+        // Deleted rows can hold places, so their bytes are cleared too
+        conn.pragma_update(None, "secure_delete", "ON")
+            .map_err(|e| format!("sqlite secure_delete: {e}"))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS bundles (
                 place_id TEXT PRIMARY KEY,
@@ -166,8 +169,12 @@ impl Cache {
         Some((alerts, ts))
     }
 
-    /// Forgets where the phone has been. Called when GPS is turned off.
+    /// Forgets where the phone has been. Called when GPS is turned off. Station lookups and map images are
+    /// stored by position without saying where it came from, so all of them go.
     pub fn delete_gps_data(&self) {
+        for table in ["nws_points", "radar_tiles"] {
+            let _ = self.conn.execute(&format!("DELETE FROM {table}"), []);
+        }
         let _ = self
             .conn
             .execute("DELETE FROM kv WHERE key = 'last_gps_place'", []);
@@ -179,6 +186,10 @@ impl Cache {
             "DELETE FROM place_alerts WHERE place_key LIKE 'gps:%' OR place_key = 'gps-current'",
             [],
         );
+        // The log still has the old rows until it is folded in
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     }
 
     /// The nearest NWS stations, nearest first. Rows from before the whole list was kept are ignored.
@@ -319,14 +330,29 @@ impl Cache {
     }
 }
 
-pub fn default_db_path() -> PathBuf {
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(data_home).join("vane/cache.db");
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    home.join(".local/share/vane/cache.db")
+/// `None` without a home folder: a shared one such as /tmp would show others where you are.
+fn default_db_path() -> Option<PathBuf> {
+    home_path("XDG_DATA_HOME", ".local/share").map(|p| p.join("vane/cache.db"))
+}
+
+/// The folder in `var`, or `fallback` in the home folder.
+pub fn home_path(var: &str, fallback: &str) -> Option<PathBuf> {
+    let set = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    set(var).or_else(|| Some(set("HOME")?.join(fallback)))
+}
+
+/// Creates a folder only this user can open, or closes an existing one to others.
+pub fn private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
 #[cfg(test)]
@@ -353,9 +379,35 @@ mod tests {
 
         // Turning GPS off forgets the location
         cache.set_kv("last_gps_place", "{}");
+        cache.put_nws_stations(47.66, -117.43, &[("KGEG".into(), "Intl".into())]);
+        cache.put_blob("model:(47.66, -117.43)", b"x");
         cache.delete_gps_data();
+        assert!(cache.get_nws_stations(47.66, -117.43).is_none());
+        assert!(cache.get_blob("model:(47.66, -117.43)").is_none());
         assert!(cache.get_bundle_for(&b.place).unwrap().is_none());
         assert!(cache.get_kv("last_gps_place").is_none());
+    }
+
+    #[test]
+    fn the_cache_folder_is_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vane-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        // The address is gone from the files, not only from the table
+        let cache = Cache::open(&dir.join("cache.db")).unwrap();
+        cache.put_nws_stations(12.34, 56.78, &[("KGEG".into(), "Intl".into())]);
+        cache.delete_gps_data();
+        let left = std::fs::read_dir(&dir).unwrap().any(|f| {
+            let bytes = std::fs::read(f.unwrap().path()).unwrap();
+            bytes.windows(11).any(|w| w == b"12.34,56.78")
+        });
+        drop(cache);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(mode, 0o700);
+        assert!(!left);
     }
 
     #[test]

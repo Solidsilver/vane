@@ -39,6 +39,7 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, HttpError> {
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
             .timeout_connect(Some(Duration::from_secs(5)))
+            .https_only(true)
             // Keep per-host concurrency modest so IEM does not drop mobile connections
             .max_idle_connections_per_host(3)
             .max_idle_age(Duration::from_secs(30))
@@ -125,13 +126,31 @@ pub fn fetch_cached(
     }
 }
 
-pub fn is_png(b: &[u8]) -> bool {
+/// A PNG no larger than a map tile should be, going by its header. A small file can unpack to gigabytes.
+fn is_tile(b: &[u8]) -> bool {
+    let side = |at: usize| {
+        b.get(at..at + 4)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_be_bytes)
+    };
     b.starts_with(b"\x89PNG\r\n\x1a\n")
+        && b.get(12..16) == Some(b"IHDR")
+        && [16, 20]
+            .into_iter()
+            .all(|at| side(at).is_some_and(|n| (1..=1024).contains(&n)))
 }
 
 /// A tile address. Frames are absolute times, so a cached tile never changes meaning.
 pub fn fetch_tile(cache: Option<&Cache>, key: &str, url: &str) -> Result<Vec<u8>, String> {
-    Ok(fetch_cached(cache, key, url, 30 * 86_400, is_png)?.bytes)
+    let bytes = fetch_cached(cache, key, url, 30 * 86_400, is_tile)?.bytes;
+    if is_tile(&bytes) {
+        return Ok(bytes);
+    }
+    // Stored before tiles were checked
+    if let Some(c) = cache {
+        c.delete_blob(key);
+    }
+    Err("Unexpected reply from server".into())
 }
 
 /// Each NEXRAD mosaic and the area it covers.
@@ -462,6 +481,19 @@ pub fn read_satellite(bgra: &mut [u8], width: usize, dark: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tile_sized_images_are_unpacked() {
+        let png = |w: u32, h: u32| {
+            let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            b.extend(w.to_be_bytes());
+            b.extend(h.to_be_bytes());
+            b
+        };
+        assert!(is_tile(&png(256, 256)));
+        assert!(!is_tile(&png(32_768, 32_768)) && !is_tile(&png(0, 256)) && !is_tile(&png(256, 5000)));
+        assert!(!is_tile(&png(256, 256)[..20]) && !is_tile(b"<html>"));
+    }
 
     #[test]
     fn urls_match_live_iem_layers() {

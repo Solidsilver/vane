@@ -12,6 +12,9 @@ pub struct Place {
     pub elevation_ft: Option<i32>,
     #[serde(default)]
     pub is_gps: bool,
+    /// Two-letter country code from the place search. Unknown for GPS fixes and places saved by old versions.
+    #[serde(default)]
+    pub country: Option<String>,
 }
 
 impl Place {
@@ -24,6 +27,7 @@ impl Place {
             lon: -117.4260,
             elevation_ft: Some(1843),
             is_gps: false,
+            country: Some("US".into()),
         }
     }
 
@@ -53,14 +57,22 @@ impl Place {
         6371.0 * (dlon * mid.cos()).hypot(dlat)
     }
 
-    /// Rough US + territory bounds (CONUS, Alaska, Hawaii, PR/USVI, Guam/CNMI).
+    /// Whether the US National Weather Service may cover this place. Without a country code this goes by
+    /// rough bounds, which take in some of Canada and Mexico; NWS itself then says no.
     pub fn is_us(&self) -> bool {
+        const NWS: [&str; 6] = ["US", "PR", "VI", "GU", "MP", "AS"];
+        // Old versions saved the country at the end of the region, as in "Ontario, CA"
+        let saved = self.region.rsplit_once(", ").map(|(_, c)| c);
+        if let Some(c) = self.country.as_deref().or(saved.filter(|_| !self.is_gps)) {
+            return NWS.contains(&c);
+        }
         let conus = (24.4..=49.4).contains(&self.lat) && (-125.0..=-66.9).contains(&self.lon);
         let alaska = (51.2..=71.5).contains(&self.lat) && (-179.2..=-129.9).contains(&self.lon);
         let hawaii = (18.8..=22.3).contains(&self.lat) && (-160.3..=-154.7).contains(&self.lon);
         let pr_vi = (17.6..=18.6).contains(&self.lat) && (-67.4..=-64.5).contains(&self.lon);
-        let guam = (13.2..=15.4).contains(&self.lat) && (144.6..=146.0).contains(&self.lon);
-        conus || alaska || hawaii || pr_vi || guam
+        let guam = (13.1..=20.6).contains(&self.lat) && (144.5..=146.2).contains(&self.lon);
+        let samoa = (-14.6..=-11.0).contains(&self.lat) && (-171.2..=-168.1).contains(&self.lon);
+        conus || alaska || hawaii || pr_vi || guam || samoa
     }
 }
 
@@ -268,6 +280,11 @@ pub struct HourSlot {
 }
 
 impl HourSlot {
+    /// Dry, or not reported.
+    fn may_be_dry(&self) -> bool {
+        !self.precip_known || self.precip_mm < 0.1
+    }
+
     pub fn temp_band_c(&self, band: BandWidth) -> (f64, f64) {
         match band {
             BandWidth::Narrow50 => (self.temp_p25_c, self.temp_p75_c),
@@ -482,13 +499,13 @@ impl WeatherBundle {
             let kind = dominant.noun();
             let now_wet = m15.first().is_some_and(|s| s.precip_mm >= 0.08);
             if now_wet {
-                if let Some(dry) = slice.iter().skip(1).find(|h| h.precip_mm < 0.1) {
-                    return format!(
-                        "{kind} easing around {}",
-                        format_hhmm(dry.ts, self.utc_offset_sec)
-                    );
-                }
-                return format!("{kind} continuing through today");
+                return match slice.iter().skip(1).find(|h| h.may_be_dry()) {
+                    Some(h) if h.precip_known => {
+                        format!("{kind} easing around {}", format_hhmm(h.ts, self.utc_offset_sec))
+                    }
+                    Some(_) => format!("{kind} now, later hours not reported"),
+                    None => format!("{kind} continuing through today"),
+                };
             } else if let Some(first) = m15.iter().find(|s| s.precip_mm >= 0.08) {
                 let mins = ((first.ts - now_ts).max(5) / 60).max(5);
                 return format!("{kind} starting in about {mins} min");
@@ -506,13 +523,16 @@ impl WeatherBundle {
         let now_wet = slice[0].precip_mm >= 0.15;
         if now_wet {
             let kind = slice[0].precip_kind.noun();
-            if let Some(dry) = slice.iter().skip(1).take(24).find(|h| h.precip_mm < 0.1) {
-                return format!(
-                    "{kind} tapering around {}",
-                    format_hhmm(dry.ts, self.utc_offset_sec)
-                );
-            }
-            return format!("Steady {} for the next day", kind.to_lowercase());
+            return match slice.iter().skip(1).take(24).find(|h| h.may_be_dry()) {
+                Some(h) if h.precip_known => {
+                    format!(
+                        "{kind} tapering around {}",
+                        format_hhmm(h.ts, self.utc_offset_sec)
+                    )
+                }
+                Some(_) => format!("{kind} now, later hours not reported"),
+                None => format!("Steady {} for the next day", kind.to_lowercase()),
+            };
         } else if let Some(wet) = slice
             .iter()
             .skip(1)
@@ -539,10 +559,12 @@ impl WeatherBundle {
             );
         }
 
+        // An hour without a report ends the search, since it may not be dry
         if let Some(wet_later) = self
             .slice_for_span(now_ts, Span::Days10)
             .iter()
-            .find(|h| h.precip_mm >= 0.3)
+            .find(|h| h.precip_mm >= 0.3 || !h.precip_known)
+            .filter(|h| h.precip_known)
         {
             let days = local_day_index(wet_later.ts, self.utc_offset_sec)
                 - local_day_index(now_ts, self.utc_offset_sec);
@@ -767,6 +789,7 @@ mod tests {
             lon: 144.79,
             elevation_ft: None,
             is_gps: false,
+            country: None,
         };
         let cancun = Place {
             id: "c".into(),
@@ -776,9 +799,53 @@ mod tests {
             lon: -86.85,
             elevation_ft: None,
             is_gps: false,
+            country: None,
         };
         assert!(guam.is_us());
         assert!(!cancun.is_us());
+
+        // Inside the rough bounds, so only the country tells it apart
+        let toronto = |region: &str, country: Option<&str>| Place {
+            name: "Toronto".into(),
+            region: region.into(),
+            lat: 43.65,
+            lon: -79.38,
+            country: country.map(Into::into),
+            ..guam.clone()
+        };
+        assert!(!toronto("Ontario, CA", Some("CA")).is_us());
+        assert!(!toronto("Ontario, CA", None).is_us(), "saved by an old version");
+        assert!(toronto("CA", None).is_us(), "a US state, not a country");
+        let pago = Place {
+            lat: -14.28,
+            lon: -170.70,
+            ..guam.clone()
+        };
+        assert!(pago.is_us());
+        let gps = Place {
+            region: "47.66°, -117.43°".into(),
+            lat: 47.66,
+            lon: -117.43,
+            is_gps: true,
+            ..guam
+        };
+        assert!(gps.is_us());
+    }
+
+    #[test]
+    fn an_unreported_hour_is_not_dry() {
+        let mut b = crate::sample::spokane_snow();
+        b.minutely_15.clear();
+        let now = b.hours[0].ts;
+        for h in &mut b.hours {
+            (h.precip_mm, h.precip_known) = (1.0, true);
+        }
+        let says = |b: &WeatherBundle| b.next_change_summary(now, Units::default());
+        assert!(says(&b).starts_with("Steady"), "{}", says(&b));
+        (b.hours[3].precip_mm, b.hours[3].precip_known) = (0.0, false);
+        assert!(says(&b).ends_with("later hours not reported"), "{}", says(&b));
+        b.hours[3].precip_known = true;
+        assert!(says(&b).contains("tapering"), "{}", says(&b));
     }
 
     #[test]

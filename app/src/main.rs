@@ -23,7 +23,20 @@ use weather_core::model::{
 };
 use weather_core::time::{format_age, format_alert_window, format_hhmm, honest_time_label, now_unix};
 
-const APP_ID: &str = "mobi.wilson.Vane";
+const APP_ID: &str = "io.github.solidsilver.Vane";
+/// Where the data comes from, with the links its licenses ask for.
+const CREDITS: &str = concat!(
+    "Forecast and air quality: <a href=\"https://open-meteo.com/\">Open-Meteo.com</a> ",
+    "(<a href=\"https://creativecommons.org/licenses/by/4.0/\">CC BY 4.0</a>), with air quality from ",
+    "<a href=\"https://ads.atmosphere.copernicus.eu/\">CAMS</a>. Vane works out the ranges and averages ",
+    "between points.\n",
+    "Alerts and measurements: <a href=\"https://www.weather.gov/\">National Weather Service</a>\n",
+    "Radar and satellite: NOAA, via <a href=\"https://mesonet.agron.iastate.edu/\">Iowa Environmental Mesonet</a>\n",
+    "Smoke: <a href=\"https://www.ospo.noaa.gov/products/land/hms.html\">NOAA Hazard Mapping System</a>\n",
+    "Map: <a href=\"https://www.naturalearthdata.com/\">Natural Earth</a>, US Census Bureau, and ",
+    "<a href=\"https://www.geonames.org/\">GeoNames</a> ",
+    "(<a href=\"https://creativecommons.org/licenses/by/4.0/\">CC BY 4.0</a>, simplified)"
+);
 /// When every place was last checked for alerts in the background.
 const LAST_CHECK_KV: &str = "last_alert_check";
 const FONT_FILE: &str = "SofiaSansExtraCondensed.ttf";
@@ -41,7 +54,7 @@ fn main() -> glib::ExitCode {
     gio::resources_register_include!("weather.gresource").expect("gresource compiled in");
     let app = adw::Application::builder()
         .application_id(APP_ID)
-        .resource_base_path("/mobi/wilson/Vane")
+        .resource_base_path("/io/github/solidsilver/Vane")
         .build();
 
     app.connect_startup(|_| {
@@ -90,7 +103,9 @@ fn run_alert_check() -> bool {
             }
         }
         if check.failed.is_empty() {
-            cache.set_kv(LAST_CHECK_KV, &now_unix().to_string());
+            if delivered {
+                cache.set_kv(LAST_CHECK_KV, &now_unix().to_string());
+            }
             return delivered;
         }
         for (place, e) in &check.failed {
@@ -128,7 +143,7 @@ fn load_font() {
 
 fn load_css() {
     let provider = gtk::CssProvider::new();
-    provider.load_from_resource("/mobi/wilson/Vane/style.css");
+    provider.load_from_resource("/io/github/solidsilver/Vane/style.css");
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -1204,10 +1219,30 @@ impl Ui {
     /// How long ago every place was checked in the background, if ever.
     fn last_alert_check(&self) -> Option<String> {
         if self.fixed_now.get().is_some() {
-            return None;
+            return Some("5 min ago".into());
         }
         let at = Cache::open_default().ok()?.get_kv(LAST_CHECK_KV)?.parse().ok()?;
         Some(format_age(at, now_unix()))
+    }
+
+    /// What the background check does, and what it misses.
+    fn alert_check_note(&self) -> String {
+        let mut note = match self.last_alert_check() {
+            Some(age) => format!("Checked every 15 min, and on wake. Last checked {age}"),
+            // The app itself cannot check while closed
+            None => "Not checked in the background yet. This needs the vane-alerts timer".into(),
+        };
+        let settings = self.settings.borrow();
+        let missed: Vec<&str> = settings
+            .places
+            .iter()
+            .filter(|p| !p.is_us())
+            .map(|p| p.name.as_str())
+            .collect();
+        if !missed.is_empty() {
+            note += &format!(". US only, so not for {}", missed.join(", "));
+        }
+        glib::markup_escape_text(&note).into()
     }
 
     fn open_places_sheet(self: &Rc<Self>) {
@@ -1480,10 +1515,7 @@ impl Ui {
 
         let notif_row = adw::SwitchRow::builder()
             .title("Moderate and severe alerts")
-            .subtitle(match self.last_alert_check() {
-                Some(age) => format!("Checked every 15 min, and on wake. Last checked {age}"),
-                None => "Checked every 15 min, and on wake".into(),
-            })
+            .subtitle(self.alert_check_note())
             .active(st_snap.alert_notifications)
             .build();
         {
@@ -1515,10 +1547,19 @@ impl Ui {
         let src_group = adw::PreferencesGroup::builder().title("Sources").build();
         let src_row = adw::ActionRow::builder()
             .title("Forecast and observations")
-            .subtitle(source_text)
+            .subtitle(glib::markup_escape_text(&source_text))
             .build();
         src_group.add(&src_row);
         content.append(&src_group);
+        content.append(
+            &gtk::Label::builder()
+                .label(CREDITS)
+                .use_markup(true)
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(["credits"])
+                .build(),
+        );
 
         let scroll = gtk::ScrolledWindow::builder()
             .child(&content)

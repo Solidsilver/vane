@@ -316,6 +316,9 @@ pub fn join_alerts(api: Option<&Value>, shapes: Option<&Value>, now: i64) -> Vec
 
 /// Full text for an alert known only by its shape.
 pub fn fetch_alert(id: &str) -> Result<Alert, String> {
+    if !crate::nws::is_plain_id(id) {
+        return Err("Unexpected reply from server".into());
+    }
     let bytes = http_get(&format!("https://api.weather.gov/alerts/{id}"))?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| "Unexpected reply from server".to_string())?;
     parse_alert_feature(&v, now_unix()).ok_or_else(|| "This alert has ended".into())
@@ -450,6 +453,7 @@ pub fn parse_smoke_kml(kml: &str) -> Vec<SmokePlume> {
                             let mut n = p.split(',').map(str::parse::<f64>);
                             Some((n.next()?.ok()?, n.next()?.ok()?))
                         })
+                        .filter(|(x, y)| x.is_finite() && y.is_finite())
                         .collect(),
                 );
             }

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.solidsilver.Vane</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Vane</name>
+  <summary>See what the weather will do, and how sure the forecast is</summary>
+  <developer id="io.github.solidsilver">
+    <name>Solidsilver</name>
+  </developer>
+  <description>
+    <p>Vane shows the next ten days on one continuous graph, with the range the forecast models disagree over drawn in.</p>
+    <p>A full-screen map adds radar, clouds, smoke, temperature, moving wind, and US weather alerts, from two hours ago to a day ahead. It is made for Linux phones and also fits the desktop.</p>
+    <p>Forecasts work worldwide. Alerts, station measurements, and radar cover the United States.</p>
+  </description>
+  <launchable type="desktop-id">io.github.solidsilver.Vane.desktop</launchable>
+  <url type="homepage">https://github.com/Solidsilver/vane</url>
+  <url type="bugtracker">https://github.com/Solidsilver/vane/issues</url>
+  <url type="vcs-browser">https://github.com/Solidsilver/vane</url>
+  <categories>
+    <category>Utility</category>
+    <category>Science</category>
+  </categories>
+  <requires>
+    <display_length compare="ge">360</display_length>
+    <internet>always</internet>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-27">
+      <description>
+        <p>First public version.</p>
+      </description>
+    </release>
+  </releases>
+</component>

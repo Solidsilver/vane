@@ -1,0 +1,17 @@
+name: Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t vane-build - < Dockerfile
+      - run: sh cargo.sh fmt --all --check
+      - run: sh cargo.sh clippy --workspace --all-targets --all-features -- -D warnings
+      - run: sh cargo.sh test --workspace

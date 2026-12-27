@@ -68,7 +68,7 @@ pub fn fetch_gps_place() -> Result<Place, String> {
     .map_err(|e| format!("geoclue client: {e}"))?;
 
     // Accuracy level 5 = Neighborhood (avoid Street-level precision for weather, #13)
-    set_prop(&conn, &client_path, "DesktopId", &"mobi.wilson.Vane".to_variant());
+    set_prop(&conn, &client_path, "DesktopId", &crate::APP_ID.to_variant());
     set_prop(&conn, &client_path, "RequestedAccuracyLevel", &5u32.to_variant());
     set_prop(&conn, &client_path, "DistanceThreshold", &1000u32.to_variant());
 
@@ -111,6 +111,7 @@ pub fn fetch_gps_place() -> Result<Place, String> {
                     lon,
                     elevation_ft: None,
                     is_gps: true,
+                    country: None,
                 })
             }
             _ => Err("GPS returned no coordinates".into()),

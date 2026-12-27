@@ -1,6 +1,5 @@
 [workspace]
 members = ["core", "app"]
-default-members = ["core"]
 resolver = "3"
 
 [profile.release]

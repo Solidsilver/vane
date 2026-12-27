@@ -29,7 +29,8 @@ impl Blend for f64 {
 pub struct Reading {
     pub temp_c: f64,
     pub wind_kmh: f64,
-    pub gust_kmh: f64,
+    /// `None` when the model did not say.
+    pub gust_kmh: Option<f64>,
     /// Where the wind comes from.
     pub from_deg: f64,
     /// What falls in the hour that starts here. `None` when the model did not say.
@@ -58,13 +59,20 @@ impl Blend for Reading {
         // Average the wind as a vector, so 350° and 10° give 0°
         let u = sum(&|p| p.wind_kmh * p.from_deg.to_radians().sin());
         let v = sum(&|p| p.wind_kmh * p.from_deg.to_radians().cos());
-        let known = parts.iter().all(|(p, k)| *k <= 0.0 || p.precip_mm.is_some());
+        // Unknown if any part is
+        let all = |f: &dyn Fn(&Self) -> Option<f64>| {
+            parts
+                .iter()
+                .filter(|(_, k)| *k > 0.0)
+                .map(|(p, k)| Some(f(p)? * k))
+                .sum::<Option<f64>>()
+        };
         Self {
             temp_c: sum(&|p| p.temp_c),
             wind_kmh: u.hypot(v),
-            gust_kmh: sum(&|p| p.gust_kmh),
+            gust_kmh: all(&|p| p.gust_kmh),
             from_deg: u.atan2(v).to_degrees().rem_euclid(360.0),
-            precip_mm: known.then(|| sum(&|p| p.precip_mm.unwrap_or(0.0))),
+            precip_mm: all(&|p| p.precip_mm),
             melt: sum(&|p| p.melt),
             ice: sum(&|p| p.ice),
         }
@@ -264,7 +272,7 @@ pub fn parse_model(v: &Value, asked: &[(f64, f64)]) -> Result<Series<Reading>, S
         Some(Reading {
             temp_c,
             wind_kmh,
-            gust_kmh: n("wind_gusts_10m", i).unwrap_or(wind_kmh),
+            gust_kmh: n("wind_gusts_10m", i),
             from_deg: n("wind_direction_10m", i)?,
             precip_mm,
             melt,
@@ -295,7 +303,8 @@ fn parse_series<T>(
         .ok_or(ODD)?;
     let times: Vec<i64> = list[0]["hourly"]["time"]
         .as_array()
-        .map(|t| t.iter().filter_map(Value::as_i64).collect())
+        // Dropping a bad time would shift every later hour
+        .and_then(|t| t.iter().map(Value::as_i64).collect())
         .unwrap_or_default();
     if times.len() <= spare
         || times.windows(2).any(|w| w[1] - w[0] != HOUR)
@@ -386,7 +395,7 @@ mod tests {
 
         // Halfway between hours, and nothing outside them
         let later = s.at_time(T0 + 1800).unwrap().points[12].unwrap();
-        assert!((later.temp_c - 13.0).abs() < 1e-9 && (later.gust_kmh - 35.0).abs() < 1e-9);
+        assert!((later.temp_c - 13.0).abs() < 1e-9 && (later.gust_kmh.unwrap() - 35.0).abs() < 1e-9);
         assert!(later.from_deg < 1e-6 || later.from_deg > 359.9);
         assert!(s.at_time(T0 - 1).is_none() && s.at_time(T0 + 3601).is_none());
     }
@@ -423,12 +432,20 @@ mod tests {
             }
             if i == 3 {
                 v["hourly"]["precipitation"][1] = Value::Null;
+                v["hourly"]["wind_gusts_10m"][0] = Value::Null;
             }
         });
         let grid = parse_model(&gap, &pts).unwrap().at_time(T0).unwrap();
         assert!(grid.points[12].is_none() && grid.points[11].is_some());
         assert!(grid.at(pts[12].0, pts[12].1).is_none());
         assert_eq!(grid.points[3].unwrap().precip_mm, None, "unknown is not dry");
+        assert_eq!(
+            grid.points[3].unwrap().gust_kmh,
+            None,
+            "nor is it the steady wind"
+        );
+        let late = reply(&pts, |_, v| v["hourly"]["time"][0] = Value::Null);
+        assert!(parse_model(&late, &pts).is_err(), "hours would shift");
         let err = json!({"error": true, "reason": "Minutely API request limit exceeded."});
         assert!(parse_model(&err, &pts).unwrap_err().contains("limit"));
         assert!(parse_model(&json!([]), &pts).is_err());
