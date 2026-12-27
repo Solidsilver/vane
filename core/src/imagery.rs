@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-const USER_AGENT: &str = "Vane/0.1 (+https://github.com/solidsilver/linux-weather)";
+const USER_AGENT: &str = "Vane/0.1 (+https://github.com/solidsilver/vane)";
 const IEM: &str = "https://mesonet.agron.iastate.edu";
 /// Radar loop: two hours in 10-minute steps, oldest first.
 pub const RADAR_FRAMES: usize = 13;

@@ -6,7 +6,7 @@ use crate::time::{now_unix, parse_iso8601};
 use serde_json::Value;
 use std::time::Duration;
 
-const USER_AGENT: &str = "(Vane/0.1, https://github.com/solidsilver/linux-weather)";
+const USER_AGENT: &str = "(Vane/0.1, https://github.com/solidsilver/vane)";
 
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
