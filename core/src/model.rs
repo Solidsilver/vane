@@ -146,9 +146,9 @@ impl Span {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Hours12 => "12 h",
-            Self::Days2 => "2 d",
-            Self::Days10 => "10 d",
+            Self::Hours12 => "12h",
+            Self::Days2 => "2d",
+            Self::Days10 => "10d",
         }
     }
 }
