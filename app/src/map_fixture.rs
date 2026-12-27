@@ -1,11 +1,10 @@
 //! Made-up but repeatable map data around Spokane, for the screenshot checks. Never in a normal build.
 //! Colours and formats match the live services, so the same readers run on both.
 use serde_json::{Value, json};
+use weather_core::grid::{Reading, Series, grid_points, parse_model, parse_particles};
 use weather_core::imagery::{Latest, n0q_rgb};
 use weather_core::map::{Bounds, Viewport, unproject};
-use weather_core::overlays::{
-    MapAlerts, Smoke, WindGrid, grid_points, join_alerts, parse_smoke_kml, parse_wind,
-};
+use weather_core::overlays::{MapAlerts, Smoke, join_alerts, parse_smoke_kml};
 use weather_core::sample;
 
 pub fn latest(now: i64) -> Latest {
@@ -145,20 +144,57 @@ pub fn smoke(now: i64) -> Smoke {
     }
 }
 
-pub fn wind(v: &Viewport, now: i64) -> WindGrid {
+/// 30 hourly values per point from `f(lat, lon, hours from now)`.
+fn hourly(v: &Viewport, now: i64, f: impl Fn(f64, f64, f64) -> Value) -> (Vec<(f64, f64)>, Value) {
     let points = grid_points(v);
-    let reply: Value = points
+    let start = now - now.rem_euclid(3600) - 3 * 3600;
+    let reply = points
         .iter()
         .map(|&(lat, lon)| {
-            let n = noise(lon * 1.7, lat * 1.9);
-            json!({"current": {
-                "time": now - now.rem_euclid(900),
-                "temperature_2m": (47.6 - lat) * 4.0 - 1.5 + n * 5.0,
-                "wind_speed_10m": if n < 0.12 { 1.0 } else { 8.0 + n * 48.0 },
-                "wind_direction_10m": (215.0 + n * 70.0).round(),
-                "wind_gusts_10m": 16.0 + n * 70.0,
-            }})
+            let mut hourly = json!({});
+            for i in 0..30i64 {
+                let mut row = f(lat, lon, i as f64 - 3.0);
+                row["time"] = json!(start + i * 3600);
+                for (k, v) in row.as_object().expect("a row is an object") {
+                    if hourly[k].is_null() {
+                        hourly[k] = json!([]);
+                    }
+                    hourly[k].as_array_mut().expect("just made").push(v.clone());
+                }
+            }
+            json!({ "hourly": hourly })
         })
         .collect();
-    parse_wind(&reply, &points).expect("fixture reply is well formed")
+    (points, reply)
+}
+
+/// A front crosses from the west in the evening: the wind turns north-west and snow follows.
+pub fn model(v: &Viewport, now: i64) -> Series<Reading> {
+    let (points, reply) = hourly(v, now, |lat, lon, t| {
+        let n = noise(lon * 1.7, lat * 1.9);
+        let front = ((t - 4.0 - (lon + 119.5)) / 3.0).clamp(0.0, 1.0);
+        let temp = (47.4 - lat) * 4.0 + 0.5 + n * 3.0 - front * 3.0;
+        let off = lon + 121.0 - t * 0.5;
+        let precip = (4.0 * (-off * off).exp() * (0.4 + n)).max(0.0);
+        json!({
+            "temperature_2m": temp,
+            "wet_bulb_temperature_2m": temp - 1.0,
+            "wind_speed_10m": if n < 0.12 { 1.0 } else { 8.0 + n * 38.0 + front * 12.0 },
+            "wind_direction_10m": (215.0 + n * 60.0 + front * 50.0).round(),
+            "wind_gusts_10m": 16.0 + n * 60.0 + front * 25.0,
+            "precipitation": precip,
+            "snowfall": if temp < 0.5 { precip * 0.7 } else { 0.0 },
+            "weather_code": if precip < 0.1 { 3 } else if temp < 0.5 { 73 } else { 63 },
+        })
+    });
+    parse_model(&reply, &points).expect("fixture reply is well formed")
+}
+
+/// Smoke drifting east through the day.
+pub fn particles(v: &Viewport, now: i64) -> Series<f64> {
+    let (points, reply) = hourly(v, now, |lat, lon, t| {
+        let (x, y) = ((lon + 119.0 - t * 0.12) / 1.3, (lat - 47.6) / 0.8);
+        json!({ "pm2_5": 4.0 + 90.0 * (-x * x - y * y).exp() })
+    });
+    parse_particles(&reply, &points).expect("fixture reply is well formed")
 }

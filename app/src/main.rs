@@ -5,6 +5,7 @@ mod map_draw;
 #[cfg(feature = "look")]
 mod map_fixture;
 mod map_view;
+mod map_wind;
 mod notify;
 mod settings;
 mod strip;
@@ -159,6 +160,7 @@ enum WorkerMsg {
 
 struct Ui {
     window: adw::ApplicationWindow,
+    pages: gtk::Stack,
     settings: RefCell<Settings>,
     bundle: RefCell<Option<Rc<WeatherBundle>>>,
     selected: Cell<Option<usize>>,
@@ -177,6 +179,7 @@ struct Ui {
     hero_temp: gtk::Label,
     time_label: gtk::Label,
     now_pill: gtk::Button,
+    now_slot: gtk::Stack,
     summary_label: gtk::Label,
     meta_label: gtk::Label,
     alert_btn: gtk::Button,
@@ -252,23 +255,33 @@ impl Ui {
             .label("Now")
             .xalign(0.0)
             .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::End)
             .css_classes(["time-label"])
             .build();
         let now_pill = gtk::Button::builder()
             .label("Now")
             .css_classes(["now-pill"])
-            .visible(false)
             .build();
+        let now_slot = gtk::Stack::builder()
+            .hhomogeneous(false)
+            .valign(gtk::Align::Start)
+            .build();
+        now_slot.add_named(&gtk::Box::new(gtk::Orientation::Horizontal, 0), Some("empty"));
+        now_slot.add_named(&now_pill, Some("now"));
         let summary_label = gtk::Label::builder()
             .label("Loading forecast…")
             .xalign(0.0)
             .wrap(true)
+            .lines(2)
+            .ellipsize(pango::EllipsizeMode::End)
             .css_classes(["summary-label"])
             .build();
         let meta_label = gtk::Label::builder()
             .label("")
             .xalign(0.0)
             .wrap(true)
+            .lines(2)
+            .ellipsize(pango::EllipsizeMode::End)
             .css_classes(["meta-label"])
             .build();
 
@@ -408,7 +421,7 @@ impl Ui {
 
         let radar_btn = gtk::Button::builder()
             .label("Map")
-            .tooltip_text("Radar, satellite, smoke, and wind map")
+            .tooltip_text("Wind, precipitation, clouds, smoke, and temperature map")
             .css_classes(["radar-btn"])
             .build();
 
@@ -421,9 +434,14 @@ impl Ui {
         dock.append(&span_group);
         dock.append(&radar_btn);
 
+        let time_and_summary = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        time_and_summary.set_hexpand(true);
+        time_and_summary.append(&time_label);
+        time_and_summary.append(&header_text_slot(&summary_label, "summary-label"));
+
         let time_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        time_row.append(&time_label);
-        time_row.append(&now_pill);
+        time_row.append(&time_and_summary);
+        time_row.append(&now_slot);
 
         let header_right = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -432,8 +450,7 @@ impl Ui {
             .valign(gtk::Align::Center)
             .build();
         header_right.append(&time_row);
-        header_right.append(&summary_label);
-        header_right.append(&meta_label);
+        header_right.append(&header_text_slot(&meta_label, "meta-label"));
 
         let header = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -451,10 +468,14 @@ impl Ui {
         root.append(&imminent_bar.container);
         root.append(&strip.widget);
         root.append(&dock);
-        window.set_content(Some(&root));
+        // The map slides up over this as a page of its own
+        let pages = gtk::Stack::builder().transition_duration(260).build();
+        pages.add_child(&root);
+        window.set_content(Some(&pages));
 
         let ui = Rc::new(Self {
             window: window.clone(),
+            pages,
             settings: RefCell::new(settings),
             bundle: RefCell::new(None),
             selected: Cell::new(None),
@@ -470,6 +491,7 @@ impl Ui {
             hero_temp,
             time_label,
             now_pill,
+            now_slot,
             summary_label,
             meta_label,
             alert_btn,
@@ -548,7 +570,7 @@ impl Ui {
         }
         {
             let ui_cb = Rc::downgrade(&ui);
-            radar_btn.connect_clicked(move |_| with(&ui_cb, |ui| ui.open_map(map_draw::Layer::Radar)));
+            radar_btn.connect_clicked(move |_| with(&ui_cb, |ui| ui.open_map(map_draw::Fill::None)));
         }
         {
             let ui_cb = Rc::downgrade(&ui);
@@ -709,7 +731,7 @@ impl Ui {
                     #[cfg(feature = "look")]
                     "map" => {
                         let layer = std::env::var("WEATHER_LOOK_LAYER").unwrap_or_default();
-                        ui_cb.open_map(map_view::look::layer(&layer));
+                        ui_cb.open_map(map_view::look::fill(&layer));
                     }
                     _ => {}
                 });
@@ -827,7 +849,7 @@ impl Ui {
             self.hero_temp.set_label("—");
             self.hero_temp.remove_css_class("range");
             self.time_label.set_label("Now");
-            self.now_pill.set_visible(false);
+            self.now_slot.set_visible_child_name("empty");
             self.strip.clear();
             for (lane, btn, title, val) in &self.reading_btns {
                 title.set_label(lane.short_title(st.units));
@@ -901,7 +923,8 @@ impl Ui {
             honest_time_label(slot.ts, now, bundle.utc_offset_sec, !is_scrubbed)
         };
         self.time_label.set_label(&time_str);
-        self.now_pill.set_visible(is_scrubbed);
+        self.now_slot
+            .set_visible_child_name(if is_scrubbed { "now" } else { "empty" });
 
         if !is_scrubbed {
             self.summary_label
@@ -1017,15 +1040,8 @@ impl Ui {
             }
         }
 
-        // Conditional 90-min precip micro-bar (suppressed when scrubbed or stale)
-        self.imminent_bar.update(
-            if !is_scrubbed {
-                bundle.imminent_precip(now)
-            } else {
-                None
-            },
-            dark,
-        );
+        // The short-range card describes the live forecast while the graph is being explored.
+        self.imminent_bar.update(bundle.imminent_precip(now), dark);
 
         // Bottom dock city + clear status
         self.place_name.set_label(&bundle.place.name);
@@ -1147,7 +1163,7 @@ impl Ui {
         self.load_cached_then_fetch();
     }
 
-    fn open_map(&self, layer: map_draw::Layer) {
+    fn open_map(&self, fill: map_draw::Fill) {
         let offset = self
             .bundle
             .borrow()
@@ -1159,14 +1175,14 @@ impl Ui {
         // A look build can also show the map with live data, for checking the real services
         #[cfg(feature = "look")]
         let fixed_now = fixed_now.filter(|_| std::env::var_os("WEATHER_LOOK_LIVE").is_none());
-        map_view::present_map_dialog(
-            &self.window,
+        map_view::open_map_page(
+            &self.pages,
             map_view::MapOptions {
                 place: self.settings.borrow().active_place(),
                 utc_offset_sec: offset,
                 units: self.settings.borrow().units,
                 fixed_now,
-                layer,
+                fill,
                 show_alerts: Box::new(move |alerts| {
                     if let Some(w) = window.upgrade() {
                         present_alerts_dialog(&w, alerts, offset);
@@ -1197,7 +1213,7 @@ impl Ui {
     fn open_places_sheet(self: &Rc<Self>) {
         let dialog = adw::Dialog::builder()
             .title("Places & settings")
-            .content_width(360)
+            .content_width(sheet_width(&self.window))
             .content_height(560)
             .build();
 
@@ -1541,6 +1557,29 @@ impl Drop for Ui {
 }
 
 /// Lists ALL active/upcoming NWS alerts (not just the first one — C6), with proper multi-day dates and no pre-selection.
+/// Reserve two lines in the label's font so selecting an hour cannot resize the graph.
+fn header_text_slot(label: &gtk::Label, class: &str) -> gtk::Overlay {
+    let measure = gtk::Label::builder()
+        .label("\u{a0}\n\u{a0}")
+        .css_classes([class])
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    let slot = gtk::Overlay::builder().child(&measure).build();
+    slot.add_overlay(label);
+    slot.set_clip_overlay(label, true);
+    slot
+}
+
+/// Give portrait phone sheets the full window width while keeping desktop dialogs compact.
+fn sheet_width(parent: &impl IsA<gtk::Widget>) -> i32 {
+    let (width, height) = (parent.width(), parent.height());
+    if (1..600).contains(&width) && width < height {
+        width
+    } else {
+        360
+    }
+}
+
 fn present_alerts_dialog(parent: &impl IsA<gtk::Widget>, alerts: &[Alert], offset: i32) {
     let title = if alerts.len() == 1 {
         alerts[0].event.clone()
@@ -1549,7 +1588,7 @@ fn present_alerts_dialog(parent: &impl IsA<gtk::Widget>, alerts: &[Alert], offse
     };
     let dialog = adw::Dialog::builder()
         .title(title)
-        .content_width(360)
+        .content_width(sheet_width(parent))
         .content_height(500)
         .build();
 

@@ -1,10 +1,12 @@
-//! The Map dialog: pan, zoom, and tap over radar, satellite, smoke, and wind, with NWS hazard areas on top.
+//! The map page. One color fills the map, any marks go on top, and one time applies to all of them.
+//! Each layer shows what it has for that time, or says that it has nothing.
 //!
-//! Ownership: the receive loop holds the only lasting `Rc<MapView>`. Closing the dialog closes the
+//! Ownership: the receive loop holds the only lasting `Rc<MapView>`. Closing the page closes the
 //! channels, which ends the loop and frees the view, its workers, and every texture. All signal
 //! handlers and timers hold weak references.
 use crate::map_canvas::MapCanvas;
-use crate::map_draw::{self as draw, Layer, Scene};
+use crate::map_draw::{self as draw, Fill, Pixels, Scene};
+use crate::map_wind::{self, Flow, Look};
 use adw::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
 use std::cell::{Cell, RefCell};
@@ -12,16 +14,38 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 use weather_core::cache::Cache;
+use weather_core::grid::{self, Grid, Reading, Series};
 use weather_core::imagery::{self, Goes, Latest, RADAR_FRAMES, RadarSector};
 use weather_core::map::{Bounds, DEFAULT_ZOOM, TileSpot, Viewport};
-use weather_core::model::{Alert, Place, Units, deg_to_cardinal};
-use weather_core::overlays::{self, MapAlert, MapAlerts, Smoke, WindGrid};
-use weather_core::time::{format_age, format_day_short, format_hhmm, now_unix};
+use weather_core::model::{Alert, Place, PrecipKind, Units, deg_to_cardinal};
+use weather_core::overlays::{self, MapAlert, MapAlerts, Smoke, SmokeDensity};
+use weather_core::time::{format_age, format_day_short, format_hhmm, now_unix, to_local};
 
 const WORKERS: usize = 3;
 /// The overlay is drawn this much larger than the map, so short pans need no redraw.
 const MARGIN: f64 = 64.0;
-const RADAR_ALPHA: u32 = 220;
+/// The slider's steps: 10 minutes each up to now, then an hour each. Equal steps for both keep the radar
+/// loop easy to scrub on a phone.
+const NOW: usize = RADAR_FRAMES - 1;
+const LAST: usize = NOW + 24;
+const HOUR: i64 = 3600;
+/// The model grid reaches this much past the map, so short pans have wind to show.
+const MODEL_REACH: f64 = 1.2;
+/// Streaks rest after this long without a touch, to save the battery.
+const REST: Duration = Duration::from_secs(180);
+
+/// The page's name in the window's stack.
+const PAGE: &str = "map";
+/// Zoom buttons appear on maps at least this wide. Narrower ones are phones, where fingers do it.
+const WIDE: f64 = 600.0;
+/// Two taps closer together than this zoom in.
+const DOUBLE_TAP: Duration = Duration::from_millis(260);
+
+/// Cached map textures extend beyond the viewport so they can follow small pans and zooms.
+fn covers_view(from: &Viewport, to: &Viewport) -> bool {
+    let (x, y, w, h) = draw::placed(from, to, MARGIN);
+    x <= 0.0 && y <= 0.0 && x + w >= to.w && y + h >= to.h
+}
 
 /// Opens the alert details dialog.
 pub type ShowAlerts = Box<dyn Fn(&[Alert])>;
@@ -32,7 +56,7 @@ pub struct MapOptions {
     pub units: Units,
     /// Set for screenshot checks, which also replaces every request with fixtures.
     pub fixed_now: Option<i64>,
-    pub layer: Layer,
+    pub fill: Fill,
     pub show_alerts: ShowAlerts,
 }
 
@@ -58,7 +82,8 @@ enum Job {
     SatelliteTime(Goes),
     Alerts(Bounds, f64),
     Smoke,
-    Wind(Viewport),
+    Model(Viewport),
+    Particles(Viewport),
     Details(Vec<MapAlert>),
 }
 
@@ -83,19 +108,11 @@ impl Job {
             Self::SatelliteTime(_) => "satellite-time".into(),
             Self::Alerts(..) => "alerts".into(),
             Self::Smoke => "smoke".into(),
-            Self::Wind(_) => "wind".into(),
+            Self::Model(_) => "model".into(),
+            Self::Particles(_) => "particles".into(),
             Self::Details(_) => "details".into(),
         }
     }
-}
-
-struct Pixels {
-    data: Vec<u8>,
-    w: i32,
-    h: i32,
-    stride: usize,
-    /// One reading per pixel, for tap readouts.
-    values: Option<Vec<u8>>,
 }
 
 enum Done {
@@ -104,14 +121,32 @@ enum Done {
     SatelliteTime(Goes, Latest),
     Alerts(MapAlerts),
     Smoke(Smoke),
-    Wind(Viewport, WindGrid),
+    Model(Viewport, Series<Reading>),
+    Particles(Viewport, Series<f64>),
     Details(Vec<Alert>),
 }
 
 struct Tile {
+    /// Empty for radar, which is coloured by kind when first drawn.
     texture: gdk::MemoryTexture,
+    kinds: RefCell<Vec<((PrecipKind, bool), gdk::MemoryTexture)>>,
     values: Option<Vec<u8>>,
     used: Cell<u64>,
+}
+
+impl Tile {
+    /// The radar image in the colours of one kind, made when first needed.
+    fn for_kind(&self, kind: PrecipKind, dark: bool) -> gdk::MemoryTexture {
+        let mut kinds = self.kinds.borrow_mut();
+        if let Some((_, t)) = kinds.iter().find(|(k, _)| *k == (kind, dark)) {
+            return t.clone();
+        }
+        let (w, h) = (self.texture.width(), self.texture.height());
+        let values = self.values.as_deref().unwrap_or_default();
+        let t = draw::radar_pixels(values, w, h, kind, dark).texture();
+        kinds.push(((kind, dark), t.clone()));
+        t
+    }
 }
 
 /// A data feed: its newest value, the last error, and when it was last asked.
@@ -152,9 +187,20 @@ impl<T> Feed<T> {
     }
 }
 
+type Masks = Vec<(PrecipKind, Option<gdk::MemoryTexture>)>;
+
+/// What the map draws below and above the streaks, kept as textures until something changes.
 struct Overlay {
-    texture: gdk::MemoryTexture,
+    under: gdk::MemoryTexture,
+    over: gdk::MemoryTexture,
+    /// The reading beside the pin, in `over`'s own pixels.
+    pin_label: Option<(f64, f64, f64, f64)>,
+    /// Where `over` has text, in its own pixels.
+    labels: Vec<(f64, f64, f64, f64)>,
     view: Viewport,
+    settled: bool,
+    /// The time shown, to five minutes.
+    at: i64,
     /// When the next drawn alert expires, so its outline goes even if the map stays still.
     until: Option<i64>,
 }
@@ -162,20 +208,23 @@ struct Overlay {
 struct Widgets {
     canvas: MapCanvas,
     side: gtk::Box,
-    layers: adw::ToggleGroup,
+    zoom: gtk::Box,
+    title: adw::WindowTitle,
+    fills: Vec<(Fill, gtk::ToggleButton)>,
+    streaks_btn: gtk::ToggleButton,
+    gusts_btn: gtk::ToggleButton,
     alerts_btn: gtk::ToggleButton,
     play: gtk::Button,
     slider: gtk::Scale,
+    hours: gtk::DrawingArea,
     caption: gtk::Label,
     time: gtk::Label,
     legend: gtk::DrawingArea,
+    about: gtk::Label,
     credit: gtk::Label,
     status: gtk::Box,
     status_text: gtk::Label,
     retry: gtk::Button,
-    card: gtk::Box,
-    card_place: gtk::Label,
-    card_reading: gtk::Label,
 }
 
 struct MapView {
@@ -183,12 +232,16 @@ struct MapView {
     ui: Widgets,
     jobs: async_channel::Sender<Job>,
     view: Cell<Viewport>,
-    layer: Cell<Layer>,
+    fill: Cell<Fill>,
     dark: Cell<bool>,
     /// A finger, fling, or zoom animation is in progress.
     moving: Cell<bool>,
+    last_motion_request: Cell<Option<Instant>>,
     animation: RefCell<Option<adw::TimedAnimation>>,
     pin: Cell<Option<(f64, f64)>>,
+    /// The last tap, and the reading it will ask for unless a second tap follows.
+    tapped: Cell<Option<(f64, f64)>>,
+    tap_wait: RefCell<Option<glib::SourceId>>,
 
     tiles: RefCell<HashMap<String, Tile>>,
     clock: Cell<u64>,
@@ -203,9 +256,21 @@ struct MapView {
     satellite: RefCell<Feed<(Goes, Latest)>>,
     alerts: RefCell<Feed<MapAlerts>>,
     smoke: RefCell<Feed<Smoke>>,
-    wind: RefCell<Feed<(Viewport, WindGrid)>>,
+    model: RefCell<Feed<(Viewport, Series<Reading>)>>,
+    particles: RefCell<Feed<(Viewport, Series<f64>)>>,
 
-    frame: Cell<usize>,
+    /// Where each kind of precipitation falls, for this view and time.
+    masks: RefCell<Option<(Viewport, i64, Rc<Masks>)>>,
+    flow: RefCell<Flow>,
+    /// Wind for the streaks, and its time. It eases towards the chosen time, so directions turn smoothly.
+    flow_field: RefCell<Option<(f64, Grid<Reading>)>>,
+    flow_tick: RefCell<Option<gtk::TickCallbackId>>,
+    touched: Cell<Instant>,
+
+    /// Position on the slider.
+    step: Cell<usize>,
+    /// The forecast hour being looked at, so it stays put as the clock passes the hour.
+    held: Cell<Option<i64>>,
     /// The user is scrubbing or playing, so neighbouring frames are worth fetching.
     looping: Cell<bool>,
     playing: RefCell<Option<glib::SourceId>>,
@@ -235,22 +300,20 @@ fn label(css: &[&str]) -> gtk::Label {
         .build()
 }
 
-pub fn present_map_dialog(parent: &impl IsA<gtk::Widget>, opts: MapOptions) {
-    let (pw, ph) = (parent.as_ref().width(), parent.as_ref().height());
-    let dialog = adw::Dialog::builder()
-        .title(opts.place.display_title())
-        .content_width((pw - 48).clamp(360, 1100))
-        .content_height((ph - 40).clamp(420, 900))
+/// Slides the map up over everything else in `stack`.
+pub fn open_map_page(stack: &gtk::Stack, opts: MapOptions) {
+    if stack.child_by_name(PAGE).is_some() {
+        return;
+    }
+    let title = adw::WindowTitle::new(&opts.place.display_title(), "");
+    let header = adw::HeaderBar::builder()
+        .title_widget(&title)
+        .show_start_title_buttons(false)
+        .show_end_title_buttons(false)
         .build();
-
-    let alerts_btn = gtk::ToggleButton::builder()
-        .label("Alerts")
-        .active(true)
-        .tooltip_text("Show NWS warnings, watches, and advisories")
-        .css_classes(["map-alerts"])
-        .build();
-    let header = adw::HeaderBar::new();
-    header.pack_start(&alerts_btn);
+    let down = icon_button("go-down-symbolic", "Close map");
+    down.add_css_class("map-close");
+    header.pack_start(&down);
 
     let canvas = MapCanvas::new();
     canvas.update_property(&[gtk::accessible::Property::Label("Weather map")]);
@@ -266,9 +329,23 @@ pub fn present_map_dialog(parent: &impl IsA<gtk::Widget>, opts: MapOptions) {
         .margin_end(10)
         .css_classes(["map-side"])
         .build();
-    for b in [&zoom_in, &zoom_out, &recenter] {
-        side.append(b);
-    }
+    let layers = gtk::MenuButton::builder()
+        .icon_name("map-layers-symbolic")
+        .tooltip_text("Layers")
+        .direction(gtk::ArrowType::Left)
+        .css_classes(["touch-icon"])
+        .build();
+    layers.update_property(&[gtk::accessible::Property::Label("Layers")]);
+    let zoom = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .visible(false)
+        .build();
+    zoom.append(&zoom_in);
+    zoom.append(&zoom_out);
+    side.append(&recenter);
+    side.append(&layers);
+    side.append(&zoom);
 
     let status_text = label(&[]);
     status_text.set_wrap(true);
@@ -290,91 +367,169 @@ pub fn present_map_dialog(parent: &impl IsA<gtk::Widget>, opts: MapOptions) {
     status.append(&status_text);
     status.append(&retry);
 
-    let card_place = label(&["meta-label"]);
-    let card_reading = label(&["summary-label"]);
-    card_reading.set_wrap(true);
-    let card_text = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .hexpand(true)
-        .valign(gtk::Align::Center)
-        .build();
-    card_text.append(&card_reading);
-    card_text.append(&card_place);
-    let clear = icon_button("window-close-symbolic", "Clear point");
-    clear.add_css_class("flat");
-    let card = gtk::Box::builder()
-        .spacing(8)
-        .valign(gtk::Align::End)
-        .halign(gtk::Align::Start)
-        .margin_start(10)
-        .margin_end(10)
-        .margin_bottom(10)
-        .css_classes(["map-card"])
-        .visible(false)
-        .build();
-    card.append(&card_text);
-    card.append(&clear);
-
     let map = gtk::Overlay::builder().child(&canvas).vexpand(true).build();
-    for w in [
-        side.upcast_ref::<gtk::Widget>(),
-        status.upcast_ref(),
-        card.upcast_ref(),
-    ] {
-        map.add_overlay(w);
-    }
+    map.add_overlay(&side);
+    map.add_overlay(&status);
 
-    let layers = adw::ToggleGroup::builder()
-        .homogeneous(true)
-        .css_classes(["map-layers"])
+    // One color at a time
+    let grid = gtk::Grid::builder()
+        .column_spacing(8)
+        .row_spacing(8)
+        .column_homogeneous(true)
         .build();
-    for l in Layer::ALL {
-        layers.add(adw::Toggle::builder().label(l.label()).name(l.label()).build());
+    let mut fills: Vec<(Fill, gtk::ToggleButton)> = Vec::new();
+    for (i, f) in Fill::ALL.into_iter().enumerate() {
+        let b = gtk::ToggleButton::builder()
+            .label(f.title())
+            .active(f == opts.fill)
+            .build();
+        b.set_group(fills.first().map(|(_, first)| first));
+        grid.attach(&b, i as i32 % 2, i as i32 / 2, 1, 1);
+        fills.push((f, b));
     }
-    layers.set_active_name(Some(opts.layer.label()));
 
-    let play = icon_button("media-playback-start-symbolic", "Play the last two hours");
+    let marks = gtk::Box::builder().spacing(8).homogeneous(true).build();
+    let mark = |label: &str, tip: &str, on: bool| {
+        let b = gtk::ToggleButton::builder()
+            .label(label)
+            .active(on)
+            .tooltip_text(tip)
+            .build();
+        marks.append(&b);
+        b
+    };
+    let streaks_btn = mark("Wind", "Show the wind as moving streaks", true);
+    let gusts_btn = mark("Gusts", "Show gusts as faster, thinner streaks", false);
+    let alerts_btn = mark("Alerts", "Show NWS warnings, watches, and advisories", true);
+
+    let play = icon_button("media-playback-start-symbolic", "Play");
     play.set_valign(gtk::Align::Center);
-    let slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, (RADAR_FRAMES - 1) as f64, 1.0);
+    let slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, LAST as f64, 1.0);
     slider.set_hexpand(true);
     slider.set_draw_value(false);
-    slider.set_value((RADAR_FRAMES - 1) as f64);
-    slider.update_property(&[gtk::accessible::Property::Label("Radar time")]);
+    slider.set_has_origin(false);
+    slider.set_value(NOW as f64);
+    slider.update_property(&[gtk::accessible::Property::Label("Map time")]);
+    let hours = gtk::DrawingArea::builder().content_height(20).build();
     let caption = label(&["map-caption"]);
     caption.set_hexpand(true);
-    caption.set_wrap(true);
-    let time = gtk::Label::builder()
-        .xalign(1.0)
-        .css_classes(["radar-time-label"])
+    caption.set_xalign(1.0);
+    caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let time = label(&["radar-time-label"]);
+    let read = gtk::Box::builder().spacing(8).css_classes(["map-read"]).build();
+    read.append(&time);
+    read.append(&caption);
+    let when = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .hexpand(true)
         .build();
+    when.append(&read);
+    when.append(&slider);
+    when.append(&hours);
     let controls = gtk::Box::builder()
         .spacing(8)
         .css_classes(["map-controls"])
         .build();
     controls.append(&play);
-    controls.append(&slider);
-    controls.append(&caption);
-    controls.append(&time);
+    controls.append(&when);
 
+    let about = label(&["map-about"]);
+    about.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let legend = gtk::DrawingArea::builder()
         .content_height(28)
+        .margin_top(8)
+        .margin_bottom(8)
         .hexpand(true)
         .margin_start(14)
         .margin_end(14)
         .build();
     let credit = label(&["map-credit"]);
     credit.set_wrap(true);
+    // Wrapped text would otherwise ask for one long line
+    credit.set_max_width_chars(30);
+
+    let menu = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .width_request(264)
+        .css_classes(["map-menu"])
+        .build();
+    let heading = |text: &str| {
+        let l = label(&["map-heading"]);
+        l.set_label(text);
+        l
+    };
+    menu.append(&heading("Color"));
+    menu.append(&grid);
+    menu.append(&heading("On top"));
+    menu.append(&marks);
+    menu.append(&credit);
+    let popover = gtk::Popover::builder()
+        .child(&menu)
+        .has_arrow(false)
+        // Hangs from the top of its button, within a thumb's reach and clear of the header
+        .valign(gtk::Align::Start)
+        .css_classes(["map-popover"])
+        .build();
+    layers.set_popover(Some(&popover));
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     body.append(&map);
-    body.append(&layers);
     body.append(&controls);
+    body.append(&about);
     body.append(&legend);
-    body.append(&credit);
-    let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header);
-    toolbar.set_content(Some(&body));
-    dialog.set_child(Some(&toolbar));
+    let page = adw::ToolbarView::new();
+    page.add_css_class("map-page");
+    page.add_top_bar(&header);
+    page.set_content(Some(&body));
+
+    // Slides down, and lets go of the page once it is out of sight
+    let close: Rc<dyn Fn()> = {
+        let (stack, page) = (stack.downgrade(), page.downgrade());
+        Rc::new(move || {
+            let (Some(stack), Some(page)) = (stack.upgrade(), page.upgrade()) else {
+                return;
+            };
+            if stack.visible_child().as_ref() != Some(page.upcast_ref()) {
+                return;
+            }
+            if let Some(home) = stack.first_child() {
+                stack.set_transition_type(gtk::StackTransitionType::UnderDown);
+                stack.set_visible_child(&home);
+            }
+            if !stack.is_transition_running() {
+                stack.remove(&page);
+                return;
+            }
+            let page = page.downgrade();
+            let waiting: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+            let own = waiting.clone();
+            let id = stack.connect_transition_running_notify(move |stack| {
+                if stack.is_transition_running() {
+                    return;
+                }
+                if let Some(id) = own.take() {
+                    stack.disconnect(id);
+                }
+                if let Some(page) = page.upgrade() {
+                    stack.remove(&page);
+                }
+            });
+            waiting.replace(Some(id));
+        })
+    };
+    let c = close.clone();
+    down.connect_clicked(move |_| c());
+    let keys = gtk::EventControllerKey::new();
+    let c = close.clone();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key != gdk::Key::Escape {
+            return glib::Propagation::Proceed;
+        }
+        c();
+        glib::Propagation::Stop
+    });
+    page.add_controller(keys);
 
     let (job_tx, job_rx) = async_channel::unbounded::<Job>();
     let (done_tx, done_rx) = async_channel::unbounded::<(String, Result<Done, String>)>();
@@ -398,34 +553,40 @@ pub fn present_map_dialog(parent: &impl IsA<gtk::Widget>, opts: MapOptions) {
     drop(done_tx);
 
     let view = Viewport::new(opts.place.lat, opts.place.lon, DEFAULT_ZOOM, 360.0, 400.0);
-    let layer = opts.layer;
+    let fill = opts.fill;
     let map = Rc::new(MapView {
         opts,
         ui: Widgets {
             canvas,
             side,
-            layers,
+            zoom,
+            title,
+            fills,
+            streaks_btn,
+            gusts_btn,
             alerts_btn,
             play,
             slider,
+            hours,
             caption,
             time,
             legend,
+            about,
             credit,
             status,
             status_text,
             retry,
-            card,
-            card_place,
-            card_reading,
         },
         jobs: job_tx,
         view: Cell::new(view),
-        layer: Cell::new(layer),
+        fill: Cell::new(fill),
         dark: Cell::new(adw::StyleManager::default().is_dark()),
         moving: Cell::new(false),
+        last_motion_request: Cell::new(None),
         animation: RefCell::new(None),
         pin: Cell::new(None),
+        tapped: Cell::new(None),
+        tap_wait: RefCell::new(None),
         tiles: RefCell::default(),
         clock: Cell::new(0),
         queue: RefCell::default(),
@@ -437,25 +598,35 @@ pub fn present_map_dialog(parent: &impl IsA<gtk::Widget>, opts: MapOptions) {
         satellite: RefCell::default(),
         alerts: RefCell::default(),
         smoke: RefCell::default(),
-        wind: RefCell::default(),
-        frame: Cell::new(RADAR_FRAMES - 1),
+        model: RefCell::default(),
+        particles: RefCell::default(),
+        masks: RefCell::new(None),
+        flow: RefCell::default(),
+        flow_field: RefCell::new(None),
+        flow_tick: RefCell::new(None),
+        touched: Cell::new(Instant::now()),
+        step: Cell::new(NOW),
+        held: Cell::new(None),
         looping: Cell::new(false),
         playing: RefCell::new(None),
         hold: Cell::new(0),
         ticker: RefCell::new(None),
         theme: RefCell::new(None),
     });
-    map.connect(&dialog, &zoom_in, &zoom_out, &recenter, &clear);
+    map.connect(&page, &zoom_in, &zoom_out, &recenter);
     // A slow request must not keep a closed map in memory
     let results = done_rx.clone();
-    dialog.connect_closed(move |_| {
-        results.close();
+    page.connect_parent_notify(move |p| {
+        if p.parent().is_none() {
+            results.close();
+        }
     });
-    map.sync_layer();
+    map.sync_fill();
 
     #[cfg(feature = "look")]
-    look::script(&map, &dialog);
+    look::script(&map, &layers, close);
 
+    let canvas = map.ui.canvas.clone();
     glib::spawn_future_local(async move {
         while let Ok((key, result)) = done_rx.recv().await {
             map.finish(&key, result);
@@ -466,7 +637,10 @@ pub fn present_map_dialog(parent: &impl IsA<gtk::Widget>, opts: MapOptions) {
             map.refresh();
         }
     });
-    dialog.present(Some(parent));
+    stack.add_named(&page, Some(PAGE));
+    stack.set_transition_type(gtk::StackTransitionType::OverUp);
+    stack.set_visible_child(&page);
+    canvas.grab_focus();
 }
 
 /// Runs one job on a worker thread.
@@ -523,9 +697,13 @@ fn run(job: &Job, cache: Option<&Cache>, fixed_now: Option<i64>) -> Result<Done,
         )),
         Job::Alerts(bounds, zoom) => Ok(Done::Alerts(overlays::fetch_alerts(cache, *bounds, *zoom)?)),
         Job::Smoke => Ok(Done::Smoke(overlays::fetch_smoke(cache)?)),
-        Job::Wind(view) => Ok(Done::Wind(
+        Job::Model(view) => Ok(Done::Model(
             *view,
-            overlays::fetch_wind(cache, &overlays::grid_points(view))?,
+            grid::fetch_model(cache, &grid::grid_points(&reach(view)))?,
+        )),
+        Job::Particles(view) => Ok(Done::Particles(
+            *view,
+            grid::fetch_particles(cache, &grid::grid_points(&reach(view)))?,
         )),
         Job::Details(alerts) => Ok(Done::Details(
             alerts
@@ -544,24 +722,31 @@ fn run(job: &Job, cache: Option<&Cache>, fixed_now: Option<i64>) -> Result<Done,
     }
 }
 
+/// The view with a little more on every side, for the model grid.
+fn reach(v: &Viewport) -> Viewport {
+    Viewport {
+        w: v.w * MODEL_REACH,
+        h: v.h * MODEL_REACH,
+        ..*v
+    }
+}
+
 fn finish_tile(mut data: Vec<u8>, w: i32, h: i32, kind: TileKind) -> Pixels {
-    let values = match kind {
-        TileKind::Radar { .. } => {
-            let v = imagery::read_radar(&mut data);
-            // Let the map show through a little
-            for b in &mut data {
-                *b = (u32::from(*b) * RADAR_ALPHA / 255) as u8;
-            }
-            v
-        }
-        TileKind::Satellite { dark } => imagery::read_satellite(&mut data, w as usize, dark),
-    };
-    Pixels {
-        data,
-        w,
-        h,
-        stride: w as usize * 4,
-        values: Some(values),
+    match kind {
+        TileKind::Radar { .. } => Pixels {
+            values: Some(imagery::read_radar(&mut data)),
+            data,
+            w,
+            h,
+            stride: w as usize * 4,
+        },
+        TileKind::Satellite { dark } => Pixels {
+            values: Some(imagery::read_satellite(&mut data, w as usize, dark)),
+            data,
+            w,
+            h,
+            stride: w as usize * 4,
+        },
     }
 }
 
@@ -581,26 +766,17 @@ fn fixture(job: &Job, now: i64) -> Option<Done> {
         Job::SatelliteTime(g) => Done::SatelliteTime(*g, fx::latest(now)),
         Job::Alerts(b, _) => Done::Alerts(fx::alerts(*b, now)),
         Job::Smoke => Done::Smoke(fx::smoke(now)),
-        Job::Wind(v) => Done::Wind(*v, fx::wind(v, now)),
+        Job::Model(v) => Done::Model(*v, fx::model(&reach(v), now)),
+        Job::Particles(v) => Done::Particles(*v, fx::particles(&reach(v), now)),
         Job::Details(a) => Done::Details(a.iter().map(|a| a.alert.clone()).collect()),
     })
-}
-
-fn texture(p: &Pixels) -> gdk::MemoryTexture {
-    gdk::MemoryTexture::new(
-        p.w,
-        p.h,
-        gdk::MemoryFormat::B8g8r8a8Premultiplied,
-        &glib::Bytes::from(&p.data),
-        p.stride,
-    )
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> graphene::Rect {
     graphene::Rect::new(x as f32, y as f32, w as f32, h as f32)
 }
 
-/// Runs `f` with the map if the dialog is still open.
+/// Runs `f` with the map if the page is still open.
 fn with(weak: &Weak<MapView>, f: impl FnOnce(&Rc<MapView>)) {
     if let Some(m) = weak.upgrade() {
         f(&m);
@@ -614,11 +790,10 @@ impl MapView {
 
     fn connect(
         self: &Rc<Self>,
-        dialog: &adw::Dialog,
+        page: &adw::ToolbarView,
         zoom_in: &gtk::Button,
         zoom_out: &gtk::Button,
         recenter: &gtk::Button,
-        clear: &gtk::Button,
     ) {
         let weak = || Rc::downgrade(self);
         let ui = &self.ui;
@@ -634,14 +809,33 @@ impl MapView {
                     m.view.set(Viewport { w: vw, h: vh, ..v }.clamped());
                     // Not from inside layout
                     let w = Rc::downgrade(m);
-                    glib::idle_add_local_once(move || with(&w, |m| m.refresh()));
+                    glib::idle_add_local_once(move || {
+                        with(&w, |m| {
+                            m.ui.zoom.set_visible(vw >= WIDE);
+                            m.refresh();
+                        })
+                    });
                 }
             });
         });
         let w = weak();
         ui.legend.set_draw_func(move |_, cr, width, _| {
             with(&w, |m| {
-                let _ = draw::legend(cr, f64::from(width), m.layer.get(), m.opts.units, m.dark.get());
+                let _ = draw::legend(
+                    cr,
+                    f64::from(width),
+                    m.fill.get(),
+                    m.step.get() > NOW,
+                    m.opts.units,
+                    m.dark.get(),
+                );
+            });
+        });
+
+        let w = weak();
+        ui.hours.set_draw_func(move |_, cr, _, _| {
+            with(&w, |m| {
+                let _ = m.paint_hours(cr);
             });
         });
 
@@ -657,46 +851,52 @@ impl MapView {
             });
         });
         let w = weak();
-        clear.connect_clicked(move |_| {
-            with(&w, |m| {
-                m.pin.set(None);
-                m.overlay_dirty.set(true);
-                m.refresh();
-            });
-        });
-        let w = weak();
-        ui.retry.connect_clicked(move |_| with(&w, |m| m.retry()));
-        let w = weak();
-        ui.layers.connect_active_name_notify(move |g| {
-            with(&w, |m| {
-                let name = g.active_name();
-                if let Some(l) = Layer::ALL
-                    .into_iter()
-                    .find(|l| name.as_deref() == Some(l.label()))
-                {
-                    m.layer.set(l);
-                    m.sync_layer();
-                    m.refresh();
+        ui.retry.connect_clicked(move |_| with(&w, |m| m.act()));
+        for (f, b) in &ui.fills {
+            let (w, f) = (weak(), *f);
+            b.connect_toggled(move |b| {
+                // The button being left also says so
+                if b.is_active() {
+                    with(&w, |m| {
+                        m.fill.set(f);
+                        m.sync_fill();
+                        m.refresh();
+                    });
                 }
             });
-        });
-        let w = weak();
-        ui.alerts_btn.connect_toggled(move |_| {
-            with(&w, |m| {
-                m.overlay_dirty.set(true);
-                m.refresh();
+        }
+        for b in [&ui.streaks_btn, &ui.gusts_btn, &ui.alerts_btn] {
+            let w = weak();
+            b.connect_toggled(move |_| {
+                with(&w, |m| {
+                    m.touched.set(Instant::now());
+                    m.overlay_dirty.set(true);
+                    m.ui.hours.queue_draw();
+                    m.refresh();
+                });
             });
-        });
+        }
         let w = weak();
         ui.play.connect_clicked(move |_| with(&w, |m| m.toggle_play()));
         let w = weak();
         ui.slider.connect_value_changed(move |s| {
             with(&w, |m| {
-                m.frame.set((s.value().round() as usize).min(RADAR_FRAMES - 1));
+                let step = (s.value().round() as usize).min(LAST);
+                if m.step.replace(step) == step {
+                    return;
+                }
+                m.touched.set(Instant::now());
+                m.held.set((step > NOW).then(|| m.time_of(step)));
                 m.looping.set(true);
+                m.ui.legend.queue_draw();
                 m.refresh();
             });
         });
+
+        // The hour marks follow the slider's own geometry
+        let w = weak();
+        ui.slider
+            .connect_map(move |_| with(&w, |m| m.ui.hours.queue_draw()));
 
         self.connect_gestures();
 
@@ -719,18 +919,28 @@ impl MapView {
                     m.dark.set(s.is_dark());
                     m.overlay_dirty.set(true);
                     m.ui.legend.queue_draw();
+                    m.ui.hours.queue_draw();
                     m.refresh();
                 });
             })));
 
         let w = weak();
-        dialog.connect_closed(move |_| {
+        page.connect_parent_notify(move |p| {
+            if p.parent().is_some() {
+                return;
+            }
             with(&w, |m| {
-                for id in [m.playing.take(), m.ticker.take()].into_iter().flatten() {
+                for id in [m.playing.take(), m.ticker.take(), m.tap_wait.take()]
+                    .into_iter()
+                    .flatten()
+                {
                     id.remove();
                 }
                 if let Some(id) = m.theme.take() {
                     adw::StyleManager::default().disconnect(id);
+                }
+                if let Some(id) = m.flow_tick.take() {
+                    id.remove();
                 }
                 m.stop_glide();
                 m.queue.borrow_mut().clear();
@@ -742,85 +952,102 @@ impl MapView {
 
     fn connect_gestures(self: &Rc<Self>) {
         let canvas = &self.ui.canvas;
-        // The view when the current drag or pinch began; re-based when a finger joins or leaves
-        let start = Rc::new(Cell::new((self.view.get(), 0.0, 0.0)));
+        let start = Rc::new(Cell::new(self.view.get()));
         let pinching = Rc::new(Cell::new(false));
         let tap = Rc::new(Cell::new(false));
+        let quick_zoom = Rc::new(Cell::new(None::<(f64, f64)>));
         let trail: Rc<RefCell<VecDeque<(Instant, f64, f64)>>> = Rc::default();
 
         let drag = gtk::GestureDrag::new();
         let pinch = gtk::GestureZoom::new();
-        drag.group_with(&pinch);
+        // Let pinch see both touches before the single-pointer drag handles them.
+        pinch.set_propagation_phase(gtk::PropagationPhase::Capture);
 
-        let (w, s, t, tr, p) = (
+        let (w, s, t, tr, p, q) = (
             Rc::downgrade(self),
             start.clone(),
             tap.clone(),
             trail.clone(),
             pinching.clone(),
+            quick_zoom.clone(),
         );
-        drag.connect_drag_begin(move |g, _, _| {
-            // Claim at once, or the dialog's swipe-to-close takes vertical drags
-            g.set_state(gtk::EventSequenceState::Claimed);
+        drag.connect_drag_begin(move |_, x, y| {
+            if p.get() {
+                return;
+            }
             with(&w, |m| {
+                let second = m
+                    .tapped
+                    .take()
+                    .is_some_and(|(tx, ty)| (x - tx).hypot(y - ty) < 40.0);
+                if let Some(id) = m.tap_wait.take() {
+                    id.remove();
+                }
+                q.set(second.then_some((x, y)));
                 m.ui.canvas.grab_focus();
                 m.stop_glide();
                 m.moving.set(true);
-                s.set((m.view.get(), 0.0, 0.0));
-                t.set(!p.get());
+                s.set(m.view.get());
+                t.set(true);
                 tr.borrow_mut().clear();
             });
         });
-        let (w, s, t, tr, p) = (
+        let (w, t, tr, p, q) = (
             Rc::downgrade(self),
-            start.clone(),
             tap.clone(),
             trail.clone(),
             pinching.clone(),
+            quick_zoom.clone(),
         );
         drag.connect_drag_update(move |_, dx, dy| {
+            let threshold = if q.get().is_some() { dy.abs() } else { dx.hypot(dy) };
+            if p.get() || (t.get() && threshold < 9.0) {
+                return;
+            }
             with(&w, |m| {
-                if p.get() {
-                    // Remember where this finger is, for when the pinch ends
-                    let (v, ..) = s.get();
-                    s.set((v, dx, dy));
-                    return;
-                }
-                if t.get() && dx.hypot(dy) < 9.0 {
-                    return;
-                }
                 t.set(false);
-                let (v, bx, by) = s.get();
+                let v = start.get();
                 let now = m.view.get();
-                m.view.set(Viewport {
+                let v = Viewport {
                     w: now.w,
                     h: now.h,
-                    ..v.panned(dx - bx, dy - by)
-                });
-                let mut tr = tr.borrow_mut();
-                tr.push_back((Instant::now(), dx, dy));
-                while tr.len() > 2 && tr[0].0.elapsed() > Duration::from_millis(90) {
-                    tr.pop_front();
+                    ..v
+                };
+                if let Some((x, y)) = q.get() {
+                    // Drag up to zoom in, keeping the point under the second tap anchored.
+                    m.view.set(v.zoomed_about(x, y, v.zoom - dy / 140.0));
+                } else {
+                    m.view.set(v.panned(dx, dy));
+                    let mut tr = tr.borrow_mut();
+                    tr.push_back((Instant::now(), dx, dy));
+                    while tr.len() > 2 && tr[0].0.elapsed() > Duration::from_millis(90) {
+                        tr.pop_front();
+                    }
                 }
                 m.moved();
             });
         });
-        let (w, t, tr, p) = (Rc::downgrade(self), tap.clone(), trail, pinching.clone());
+        let (w, t, p, q) = (Rc::downgrade(self), tap.clone(), pinching.clone(), quick_zoom);
         drag.connect_drag_end(move |g, dx, dy| {
+            if p.get() {
+                return;
+            }
             with(&w, |m| {
-                if p.get() {
-                    return;
-                }
                 m.moving.set(false);
+                let zoom_at = q.take();
                 if t.replace(false) {
-                    if let Some((x, y)) = g.start_point() {
-                        m.inspect(x, y);
+                    if let Some(at) = zoom_at {
+                        m.zoom_by(1.0, Some(at));
+                    } else if let Some((x, y)) = g.start_point() {
+                        m.tap(x, y);
+                        m.refresh();
                     }
                     return;
                 }
-                // Carry on briefly at the speed the finger left with
-                let first = tr.borrow().front().copied();
-                if let Some((at, x, y)) = first {
+                // Carry on briefly at the speed the finger left with, for panning only.
+                if zoom_at.is_none()
+                    && let Some((at, x, y)) = trail.borrow().front().copied()
+                {
                     let secs = at.elapsed().as_secs_f64();
                     if (0.004..0.12).contains(&secs) {
                         let (vx, vy) = ((dx - x) / secs, (dy - y) / secs);
@@ -833,54 +1060,73 @@ impl MapView {
                 m.refresh();
             });
         });
-        let w = Rc::downgrade(self);
-        drag.connect_cancel(move |_, _| with(&w, |m| m.moving.set(false)));
 
-        let origin = Rc::new(Cell::new((0.0, 0.0)));
+        let origin = Rc::new(Cell::new(None));
         let from = Rc::new(Cell::new(self.view.get()));
-        let (w, p, t, o, f) = (
+        let (w, p, o, f, single) = (
             Rc::downgrade(self),
             pinching.clone(),
-            tap,
             origin.clone(),
             from.clone(),
+            drag.downgrade(),
         );
         pinch.connect_begin(move |g, _| {
-            g.set_state(gtk::EventSequenceState::Claimed);
+            let Some(center) = g.bounding_box_center() else {
+                return;
+            };
             with(&w, |m| {
+                p.set(true);
+                if let Some(single) = single.upgrade() {
+                    single.reset();
+                }
+                g.set_state(gtk::EventSequenceState::Claimed);
+                if let Some(id) = m.tap_wait.take() {
+                    id.remove();
+                }
+                m.tapped.take();
                 m.stop_glide();
                 m.moving.set(true);
-                p.set(true);
-                t.set(false);
-                o.set(g.bounding_box_center().unwrap_or((0.0, 0.0)));
+                o.set(Some(center));
                 f.set(m.view.get());
             });
         });
-        let w = Rc::downgrade(self);
+        let (w, o) = (Rc::downgrade(self), origin.clone());
         pinch.connect_scale_changed(move |g, scale| {
-            with(&w, |m| {
-                let ((ox, oy), v) = (origin.get(), from.get());
-                let (cx, cy) = g.bounding_box_center().unwrap_or((ox, oy));
-                let zoom = v.zoom + scale.max(0.01).log2();
-                m.view.set(v.zoomed_about(ox, oy, zoom).panned(cx - ox, cy - oy));
-                m.moved();
-            });
+            if let Some((ox, oy)) = o.get() {
+                with(&w, |m| {
+                    let v = from.get();
+                    let (cx, cy) = g.bounding_box_center().unwrap_or((ox, oy));
+                    let zoom = v.zoom + scale.max(0.01).log2();
+                    m.view.set(v.zoomed_about(ox, oy, zoom).panned(cx - ox, cy - oy));
+                    m.moved();
+                });
+            }
         });
         let end = {
             let w = Rc::downgrade(self);
+            let p = pinching.clone();
             move || {
+                if origin.take().is_some() {
+                    p.set(false);
+                    with(&w, |m| {
+                        m.moving.set(false);
+                        m.refresh();
+                    });
+                }
+            }
+        };
+        let cancel = end.clone();
+        pinch.connect_end(move |_, _| end());
+        pinch.connect_cancel(move |_, _| cancel());
+        let w = Rc::downgrade(self);
+        drag.connect_cancel(move |_, _| {
+            if !pinching.get() {
                 with(&w, |m| {
-                    let (_, dx, dy) = start.get();
-                    start.set((m.view.get(), dx, dy));
-                    pinching.set(false);
                     m.moving.set(false);
                     m.refresh();
                 });
             }
-        };
-        let end2 = end.clone();
-        pinch.connect_end(move |_, _| end());
-        pinch.connect_cancel(move |_, _| end2());
+        });
         canvas.add_controller(drag);
         canvas.add_controller(pinch);
 
@@ -910,6 +1156,7 @@ impl MapView {
             let Some(m) = w.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            let v = m.view.get();
             let pan = |x: f64, y: f64| m.glide(m.view.get().panned(x, y), 160);
             match key {
                 gdk::Key::Left => pan(90.0, 0.0),
@@ -918,6 +1165,11 @@ impl MapView {
                 gdk::Key::Down => pan(0.0, -90.0),
                 gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => m.zoom_by(1.0, None),
                 gdk::Key::minus | gdk::Key::KP_Subtract => m.zoom_by(-1.0, None),
+                // Read the middle of the map, then open the alerts found there
+                gdk::Key::Return | gdk::Key::KP_Enter if !m.open_pin_alerts() => {
+                    m.inspect(v.w / 2.0, v.h / 2.0);
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter => {}
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
@@ -927,7 +1179,16 @@ impl MapView {
 
     /// Redraw while a gesture runs. Tiles are requested as they come into view; data waits for the end.
     fn moved(self: &Rc<Self>) {
-        self.request();
+        let now = Instant::now();
+        self.touched.set(now);
+        if self
+            .last_motion_request
+            .get()
+            .is_none_or(|at| now - at >= Duration::from_millis(75))
+        {
+            self.last_motion_request.set(Some(now));
+            self.request();
+        }
         self.ui.canvas.queue_draw();
     }
 
@@ -991,21 +1252,25 @@ impl MapView {
         self.glide(v.zoomed_about(x, y, (v.zoom + step).round()), 220);
     }
 
-    /// Shows the controls that belong to the chosen layer.
-    fn sync_layer(&self) {
-        let l = self.layer.get();
-        let radar = l == Layer::Radar;
-        if !radar && self.playing.borrow().is_some() {
-            self.toggle_play_off();
-        }
-        self.ui.play.set_visible(radar);
-        self.ui.slider.set_visible(radar);
-        self.ui.caption.set_visible(!radar);
-        self.ui.credit.set_label(&format!(
-            "{}. Alerts: NWS. Map: Natural Earth, US Census, GeoNames.",
-            l.credit()
-        ));
+    /// Sets up what depends on the chosen color.
+    fn sync_fill(&self) {
+        self.touched.set(Instant::now());
+        let f = self.fill.get();
+        self.toggle_play_off();
+        let credits: Vec<&str> = f
+            .credit()
+            .into_iter()
+            .chain([
+                "Forecast: Open-Meteo.com (CC BY 4.0)",
+                "Alerts: NWS",
+                "Map: Natural Earth, US Census, GeoNames",
+            ])
+            .collect();
+        self.ui.credit.set_label(&format!("{}.", credits.join(". ")));
+        self.ui.legend.set_visible(f != Fill::None);
+        self.ui.about.set_visible(f == Fill::None);
         self.ui.legend.queue_draw();
+        self.ui.hours.queue_draw();
         self.overlay_dirty.set(true);
     }
 
@@ -1014,9 +1279,10 @@ impl MapView {
             id.remove();
         }
         self.ui.play.set_icon_name("media-playback-start-symbolic");
-        self.ui.play.set_tooltip_text(Some("Play the last two hours"));
+        self.ui.play.set_tooltip_text(Some("Play"));
     }
 
+    /// Plays towards now from a past moment, as radar loops do, and otherwise through the next 24 hours.
     fn toggle_play(self: &Rc<Self>) {
         if self.playing.borrow().is_some() {
             self.toggle_play_off();
@@ -1025,27 +1291,168 @@ impl MapView {
         self.ui.play.set_icon_name("media-playback-pause-symbolic");
         self.ui.play.set_tooltip_text(Some("Pause"));
         self.looping.set(true);
+        self.hold.set(0);
+        // Precipitation runs from the radar into the forecast
+        let first = if self.fill.get() == Fill::Precip { 0 } else { NOW };
+        if self.step.get() == LAST || (first == 0 && self.step.get() == NOW) {
+            self.ui.slider.set_value(first as f64);
+        }
         let w = Rc::downgrade(self);
         let id = glib::timeout_add_local(Duration::from_millis(380), move || {
             let Some(m) = w.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            let at = m.frame.get();
-            // Rest on the newest frame before starting over
-            if at == RADAR_FRAMES - 1 && m.hold.get() < 3 {
+            let at = m.step.get();
+            // Rest at now, and at the end before starting over
+            let rest = if at == LAST {
+                3
+            } else if at == NOW {
+                2
+            } else {
+                0
+            };
+            if m.hold.get() < rest {
                 m.hold.set(m.hold.get() + 1);
                 return glib::ControlFlow::Continue;
             }
-            let next = (at + 1) % RADAR_FRAMES;
+            let next = if at == LAST { first } else { at + 1 };
             // Wait for a frame rather than flash an empty, dry-looking map
-            if m.frame_ready(next) {
+            if m.fill.get() != Fill::Precip || next > NOW || m.frame_ready(next) {
                 m.hold.set(0);
+                m.touched.set(Instant::now());
                 m.ui.slider.set_value(next as f64);
             }
             glib::ControlFlow::Continue
         });
         self.playing.replace(Some(id));
         self.refresh();
+    }
+
+    // ---- Time ----
+
+    /// The moment a slider step stands for.
+    fn time_of(&self, step: usize) -> i64 {
+        let now = self.now();
+        match step {
+            NOW => now,
+            s if s > NOW => now - now.rem_euclid(HOUR) + (s - NOW) as i64 * HOUR,
+            s => match self.frame_ts(s) {
+                Some((_, ts)) if self.fill.get() == Fill::Precip => ts,
+                _ => now - now.rem_euclid(300) - (NOW - s) as i64 * imagery::RADAR_STEP_SEC,
+            },
+        }
+    }
+
+    fn shown_time(&self) -> i64 {
+        self.time_of(self.step.get())
+    }
+
+    /// Where a moment falls on the slider, in steps.
+    fn step_at(&self, ts: i64) -> f64 {
+        let now = self.now();
+        let steps = if ts <= now {
+            NOW as f64 - (now - ts) as f64 / imagery::RADAR_STEP_SEC as f64
+        } else {
+            NOW as f64 + ((ts - (now - now.rem_euclid(HOUR))) as f64 / HOUR as f64).max(0.0)
+        };
+        steps.clamp(0.0, LAST as f64)
+    }
+
+    /// The steps for which a color has something to show.
+    fn has(&self) -> (usize, usize) {
+        match self.fill.get() {
+            Fill::Clouds => (NOW, NOW),
+            _ => (0, LAST),
+        }
+    }
+
+    fn fill_ready(&self) -> bool {
+        let (a, b) = self.has();
+        (a..=b).contains(&self.step.get())
+    }
+
+    /// Radar shows for now and the past, and the forecast after that.
+    fn radar_shown(&self) -> bool {
+        self.fill.get() == Fill::Precip && self.step.get() <= NOW
+    }
+
+    /// Now shows every alert not over yet, so tomorrow's watch is seen. A forecast hour shows what applies then.
+    fn alert_shown(&self, a: &Alert) -> bool {
+        if a.is_expired(self.now()) {
+            return false;
+        }
+        self.step.get() <= NOW || a.is_active_at(self.shown_time())
+    }
+
+    fn model_at(&self, ts: i64) -> Option<Grid<Reading>> {
+        self.model.borrow().value.as_ref()?.1.at_time(ts)
+    }
+
+    fn wind_on(&self) -> bool {
+        self.ui.streaks_btn.is_active() || self.ui.gusts_btn.is_active()
+    }
+
+    // ---- Streaks ----
+
+    /// Runs the streaks while there is wind to show and someone may be looking.
+    fn sync_flow(self: &Rc<Self>) {
+        let ts = self.shown_time() as f64;
+        if self.flow_field.borrow().is_none() {
+            let field = self.model_at(ts as i64).map(|g| (ts, g));
+            self.flow_field.replace(field);
+        }
+        let run = self.wind_on()
+            && self.flow_field.borrow().is_some()
+            && map_wind::animated(&self.ui.canvas)
+            && self.touched.get().elapsed() < REST;
+        if !run {
+            if let Some(id) = self.flow_tick.take() {
+                id.remove();
+            }
+            self.ease_flow(1.0);
+            return;
+        }
+        if self.flow_tick.borrow().is_some() {
+            return;
+        }
+        let w = Rc::downgrade(self);
+        let last = Cell::new(None::<i64>);
+        let id = self.ui.canvas.add_tick_callback(move |_, clock| {
+            let Some(m) = w.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let now = clock.frame_time();
+            let dt = last.replace(Some(now)).map_or(0.0, |t| (now - t) as f64 / 1e6);
+            // After a pause, carry on rather than leap
+            let dt = dt.clamp(0.0, 0.1);
+            m.ease_flow(dt * 6.0);
+            if let Some((_, field)) = m.flow_field.borrow().as_ref() {
+                m.flow.borrow_mut().step(dt, &m.view.get(), field);
+            }
+            m.ui.canvas.queue_draw();
+            glib::ControlFlow::Continue
+        });
+        self.flow_tick.replace(Some(id));
+    }
+
+    /// Moves the streaks' time a `share` of the way to the chosen one.
+    fn ease_flow(&self, share: f64) {
+        let target = self.shown_time() as f64;
+        let Some(at) = self.flow_field.borrow().as_ref().map(|f| f.0) else {
+            return;
+        };
+        if (target - at).abs() < 1.0 {
+            return;
+        }
+        let next = at + (target - at) * share.min(1.0);
+        let next = if (target - next).abs() < 60.0 {
+            target
+        } else {
+            next
+        };
+        if let Some(g) = self.model_at(next as i64) {
+            self.flow_field.replace(Some((next, g)));
+        }
     }
 
     // ---- What is on screen ----
@@ -1074,8 +1481,8 @@ impl MapView {
     /// The raster tile job for a spot in the current layer, or `None` when the layer has no tiles there.
     fn raster_job(&self, s: &TileSpot, frame: usize) -> Option<Job> {
         let (z, x, y) = (s.z, s.x, s.y);
-        let (cache_key, url, kind) = match self.layer.get() {
-            Layer::Radar => {
+        let (cache_key, url, kind) = match self.fill.get() {
+            Fill::Precip => {
                 if !self.sector().bounds().intersects(&self.view.get().bounds()) {
                     return None;
                 }
@@ -1086,7 +1493,7 @@ impl MapView {
                     TileKind::Radar { ts },
                 )
             }
-            Layer::Satellite => {
+            Fill::Clouds => {
                 let f = self.satellite.borrow();
                 let (goes, latest) = f.value.as_ref()?;
                 let dark = self.dark.get();
@@ -1113,9 +1520,12 @@ impl MapView {
 
     fn raster_spots(&self) -> Vec<TileSpot> {
         let v = self.view.get();
-        let max = match self.layer.get() {
-            Layer::Radar if self.sector().bounds().intersects(&v.bounds()) => imagery::RADAR_MAX_Z,
-            Layer::Satellite => imagery::SATELLITE_MAX_Z,
+        if !self.fill_ready() || (self.fill.get() == Fill::Precip && !self.radar_shown()) {
+            return Vec::new();
+        }
+        let max = match self.fill.get() {
+            Fill::Precip if self.sector().bounds().intersects(&v.bounds()) => imagery::RADAR_MAX_Z,
+            Fill::Clouds => imagery::SATELLITE_MAX_Z,
             _ => return Vec::new(),
         };
         v.tiles(v.tile_zoom(max))
@@ -1151,7 +1561,17 @@ impl MapView {
 
     /// Asks for what the current view lacks, then updates labels and redraws.
     fn refresh(self: &Rc<Self>) {
+        if let Some(held) = self.held.get() {
+            let now = self.now();
+            let ahead = (held - (now - now.rem_euclid(HOUR))) / HOUR;
+            let step = NOW + ahead.clamp(0, (LAST - NOW) as i64) as usize;
+            if step != self.step.get() {
+                self.ui.slider.set_value(step as f64);
+                return;
+            }
+        }
         self.request();
+        self.sync_flow();
         self.update_labels();
         self.ui.canvas.queue_draw();
     }
@@ -1160,38 +1580,47 @@ impl MapView {
     fn request(&self) {
         let v = self.view.get();
         let mut want: Vec<Job> = Vec::new();
-        let layer = self.layer.get();
+        let fill = self.fill.get();
         let sector = self.sector();
         let goes = self.goes();
 
-        if layer == Layer::Radar && sector.bounds().intersects(&v.bounds()) {
+        if fill == Fill::Precip && sector.bounds().intersects(&v.bounds()) {
             let mut r = self.radar.borrow_mut();
             r.keep_if(|(s, _)| *s == sector);
             if r.due(60) {
                 want.push(Job::RadarTime(sector));
             }
         }
-        if layer == Layer::Satellite {
+        if fill == Fill::Clouds {
             let mut s = self.satellite.borrow_mut();
             s.keep_if(|(g, _)| *g == goes);
             if s.due(60) {
                 want.push(Job::SatelliteTime(goes));
             }
         }
-        if layer == Layer::Smoke && self.smoke.borrow().due(1800) {
+        if fill == Fill::Smoke && self.smoke.borrow().due(1800) {
             want.push(Job::Smoke);
         }
         if !self.moving.get() {
-            if layer == Layer::Wind {
-                let f = self.wind.borrow();
-                let elsewhere = f.value.as_ref().is_none_or(|(at, _)| {
+            // Fetched for another view: too far off, or at another scale
+            let elsewhere = |at: Option<&Viewport>| {
+                at.is_none_or(|at| {
                     draw::drift(at, &v) > v.w.min(v.h) * 0.1
                         || (at.zoom - v.zoom).abs() > 0.25
                         || (at.w - v.w).abs() + (at.h - v.h).abs() > 80.0
-                });
-                // After a failure wait, even if the map moved
-                if f.due(900) || (elsewhere && f.error.is_none()) {
-                    want.push(Job::Wind(v));
+                })
+            };
+            // After a failure wait, even if the map moved
+            if self.wind_on() || matches!(fill, Fill::Precip | Fill::Temp | Fill::Speed) {
+                let f = self.model.borrow();
+                if f.due(900) || (elsewhere(f.value.as_ref().map(|m| &m.0)) && f.error.is_none()) {
+                    want.push(Job::Model(v));
+                }
+            }
+            if fill == Fill::Smoke && self.step.get() > NOW {
+                let f = self.particles.borrow();
+                if f.due(3600) || (elsewhere(f.value.as_ref().map(|m| &m.0)) && f.error.is_none()) {
+                    want.push(Job::Particles(v));
                 }
             }
             if self.ui.alerts_btn.is_active() {
@@ -1215,9 +1644,9 @@ impl MapView {
             scale,
         }));
         let spots = self.raster_spots();
-        let frame = self.frame.get();
+        let frame = self.step.get().min(NOW);
         let mut frames = vec![frame];
-        if layer == Layer::Radar && self.looping.get() && !self.moving.get() {
+        if self.radar_shown() && self.looping.get() && !self.moving.get() {
             // Rolling prefetch: next 4 frames ahead of the playhead to avoid spiking IEM connections
             frames.extend((1..=4).map(|i| (frame + i) % RADAR_FRAMES));
         }
@@ -1253,7 +1682,8 @@ impl MapView {
                 Job::SatelliteTime(_) => self.satellite.borrow_mut().asked = asked,
                 Job::Alerts(..) => self.alerts.borrow_mut().asked = asked,
                 Job::Smoke => self.smoke.borrow_mut().asked = asked,
-                Job::Wind(_) => self.wind.borrow_mut().asked = asked,
+                Job::Model(_) => self.model.borrow_mut().asked = asked,
+                Job::Particles(_) => self.particles.borrow_mut().asked = asked,
                 _ => {}
             }
             self.in_flight.borrow_mut().insert(job.key());
@@ -1269,11 +1699,16 @@ impl MapView {
             .set(self.overlay_dirty.get() || !matches!(result, Ok(Done::Pixels(_))));
         match result {
             Ok(Done::Pixels(p)) => {
+                if self.pin.get().is_some() && !key.starts_with("base:") {
+                    // The pin's reading comes from these pixels
+                    self.overlay_dirty.set(true);
+                }
                 self.failed.borrow_mut().remove(key);
                 self.tiles.borrow_mut().insert(
                     key.to_string(),
                     Tile {
-                        texture: texture(&p),
+                        texture: p.texture(),
+                        kinds: RefCell::default(),
                         values: p.values,
                         used: Cell::new(self.clock.get()),
                     },
@@ -1286,8 +1721,8 @@ impl MapView {
             Ok(Done::RadarTime(sector, latest)) => {
                 let error = latest.error.clone();
                 // Someone looking at a past frame keeps that moment as newer ones arrive
-                let keep = (self.frame.get() < RADAR_FRAMES - 1)
-                    .then(|| self.frame_ts(self.frame.get()))
+                let keep = (self.step.get() < NOW)
+                    .then(|| self.frame_ts(self.step.get()))
                     .flatten();
                 self.radar.borrow_mut().set((sector, latest.clone()), error);
                 if let Some((_, ts)) = keep {
@@ -1311,9 +1746,22 @@ impl MapView {
                 let error = s.error.clone();
                 self.smoke.borrow_mut().set(s, error);
             }
-            Ok(Done::Wind(at, grid)) => {
-                let error = grid.error.clone();
-                self.wind.borrow_mut().set((at, grid), error);
+            Ok(Done::Model(at, series)) => {
+                let error = series.error.clone();
+                // Keep the streaks' own time, with the new values
+                let ts = self
+                    .flow_field
+                    .borrow()
+                    .as_ref()
+                    .map_or(self.shown_time() as f64, |f| f.0);
+                let field = series.at_time(ts as i64).map(|g| (ts, g));
+                self.flow_field.replace(field);
+                self.model.borrow_mut().set((at, series), error);
+                self.masks.replace(None);
+            }
+            Ok(Done::Particles(at, series)) => {
+                let error = series.error.clone();
+                self.particles.borrow_mut().set((at, series), error);
             }
             Ok(Done::Details(alerts)) => (self.opts.show_alerts)(&alerts),
             Err(e) => match key {
@@ -1321,7 +1769,8 @@ impl MapView {
                 "satellite-time" => self.satellite.borrow_mut().error = Some(e),
                 "alerts" => self.alerts.borrow_mut().error = Some(e),
                 "smoke" => self.smoke.borrow_mut().error = Some(e),
-                "wind" => self.wind.borrow_mut().error = Some(e),
+                "model" => self.model.borrow_mut().error = Some(e),
+                "particles" => self.particles.borrow_mut().error = Some(e),
                 _ => {
                     let mut failed = self.failed.borrow_mut();
                     let tries = failed.get(key).map_or(0, |f| f.0) + 1;
@@ -1351,22 +1800,28 @@ impl MapView {
         }
     }
 
-    fn retry(self: &Rc<Self>) {
+    /// The status card's button: go to a time the color has, or ask again for what failed.
+    fn act(self: &Rc<Self>) {
+        if !self.fill_ready() {
+            self.toggle_play_off();
+            self.ui.slider.set_value(NOW as f64);
+            return;
+        }
         self.failed.borrow_mut().clear();
         self.radar.borrow_mut().asked = None;
         self.satellite.borrow_mut().asked = None;
         self.alerts.borrow_mut().asked = None;
         self.smoke.borrow_mut().asked = None;
-        self.wind.borrow_mut().asked = None;
+        self.model.borrow_mut().asked = None;
+        self.particles.borrow_mut().asked = None;
         self.refresh();
     }
 
     // ---- Words ----
 
-    /// What the map is missing, and whether trying again could help. `None` when it is complete.
+    /// What the map is missing, and whether its button could help. `None` when it is complete.
     fn status(&self) -> Option<(String, bool)> {
         let v = self.view.get();
-        let layer = self.layer.get();
         let off = self.opts.utc_offset_sec;
         let now = self.now();
         let missing = |what: &str, e: &Option<String>| match e {
@@ -1381,7 +1836,7 @@ impl MapView {
                     true,
                 ));
             }
-            let (_, waiting, failed) = self.frame_state(self.frame.get());
+            let (_, waiting, failed) = self.frame_state(self.step.get().min(NOW));
             if waiting > 0 {
                 return Some((format!("Loading {}…", what.to_lowercase()), false));
             }
@@ -1402,25 +1857,55 @@ impl MapView {
                 )
             })
         };
-        let layer_status = match layer {
-            Layer::Radar => {
+        // Model values for the shown time, for a color or for the streaks
+        let model = |what: &str| {
+            let f = self.model.borrow();
+            match (&f.value, &f.error) {
+                (Some((_, s)), _) if s.at_time(self.shown_time()).is_none() => {
+                    Some((format!("No {} for this time.", what.to_lowercase()), true))
+                }
+                (Some(_), Some(e)) => Some((format!("{e}. {what} may be out of date."), true)),
+                (Some(_), None) => None,
+                (None, e) => missing(what, e),
+            }
+        };
+        let fill_status = match self.fill.get() {
+            _ if !self.fill_ready() => Some(("Clouds: latest picture only.".to_string(), true)),
+            Fill::None => None,
+            Fill::Precip if !self.radar_shown() => model("Forecast"),
+            Fill::Precip => {
                 let r = self.radar.borrow();
                 match &r.value {
                     _ if !self.sector().bounds().intersects(&v.bounds()) => {
                         Some(("No US radar coverage here.".to_string(), false))
                     }
-                    Some((_, latest)) => tiles("Radar", latest),
+                    Some((_, latest)) => tiles("Radar", latest).or_else(|| {
+                        let failed =
+                            self.model.borrow().error.is_some() && self.model.borrow().value.is_none();
+                        failed.then(|| ("Kind of precipitation unavailable.".into(), true))
+                    }),
                     None => missing("Radar", &r.error),
                 }
             }
-            Layer::Satellite => {
+            Fill::Clouds => {
                 let s = self.satellite.borrow();
                 match &s.value {
                     Some((_, latest)) => tiles("Satellite", latest),
                     None => missing("Satellite", &s.error),
                 }
             }
-            Layer::Smoke => {
+            Fill::Smoke if self.step.get() > NOW => {
+                let f = self.particles.borrow();
+                match (&f.value, &f.error) {
+                    (Some(_), Some(e)) => Some((format!("{e}. Smoke forecast may be out of date."), true)),
+                    (Some((_, s)), None) if s.at_time(self.shown_time()).is_none() => {
+                        Some(("No smoke forecast for this time.".into(), false))
+                    }
+                    (Some(_), None) => None,
+                    (None, e) => missing("Smoke forecast", e),
+                }
+            }
+            Fill::Smoke => {
                 let s = self.smoke.borrow();
                 match &s.value {
                     Some(k) => match &s.error {
@@ -1436,16 +1921,11 @@ impl MapView {
                     None => missing("Smoke analysis", &s.error),
                 }
             }
-            Layer::Wind => {
-                let w = self.wind.borrow();
-                match (&w.value, &w.error) {
-                    (Some(_), Some(e)) => Some((format!("{e}. Wind may not match this view."), true)),
-                    (Some(_), None) => None,
-                    (None, e) => missing("Wind", e),
-                }
-            }
+            Fill::Temp => model("Temperature"),
+            Fill::Speed => model("Wind"),
         };
-        layer_status.or_else(|| {
+        let wind_status = || self.wind_on().then(|| model("Wind")).flatten();
+        fill_status.or_else(wind_status).or_else(|| {
             if !self.ui.alerts_btn.is_active() {
                 return None;
             }
@@ -1465,80 +1945,182 @@ impl MapView {
         let ui = &self.ui;
         let off = self.opts.utc_offset_sec;
         let status = self.status();
-        let shown = (ui.status.is_visible(), ui.card.is_visible());
+        let shown = ui.status.is_visible();
         ui.status.set_visible(status.is_some());
+        if shown != ui.status.is_visible() {
+            // Names move out from under the card
+            self.overlay_dirty.set(true);
+        }
         if let Some((text, retry)) = status {
             ui.status_text.set_label(&text);
             ui.retry.set_visible(retry);
+            ui.retry
+                .set_label(if self.fill_ready() { "Retry" } else { "Go to now" });
         }
+        let on: Vec<&str> = [
+            (self.fill.get() != Fill::None).then(|| self.fill.get().title()),
+            ui.streaks_btn.is_active().then_some("Wind"),
+            ui.gusts_btn.is_active().then_some("Gusts"),
+            ui.alerts_btn.is_active().then_some("Alerts"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        ui.title.set_subtitle(&on.join(" · "));
+        // Alerts may have arrived, and the clock moves on
+        ui.hours.queue_draw();
 
-        let hhmm = |ts: Option<i64>| ts.map(|t| format_hhmm(t, off)).unwrap_or_else(|| "–".into());
-        let (caption, time) = match self.layer.get() {
-            Layer::Radar => (String::new(), hhmm(self.frame_ts(self.frame.get()).map(|f| f.1))),
-            Layer::Satellite => {
-                let s = self.satellite.borrow();
-                let caption = format!("{} infrared cloud tops", self.goes().name());
-                (caption, hhmm(s.value.as_ref().map(|(_, l)| l.ts)))
-            }
-            Layer::Smoke => {
-                let s = self.smoke.borrow();
-                let caption = match &s.value {
-                    // The analysis day is a UTC date
-                    Some(k) => match k.window() {
-                        Some((a, b)) => format!(
-                            "Satellite passes {} {} to {}",
-                            format_day_short(a, off),
-                            format_hhmm(a, off),
-                            format_hhmm(b, off)
-                        ),
-                        None => format!("Analysis for {} (UTC day)", format_day_short(k.day, 0)),
-                    },
-                    None => "Smoke seen from satellite".into(),
-                };
-                (caption, String::new())
-            }
-            Layer::Wind => {
-                let w = self.wind.borrow();
-                let caption = format!("Model wind in {} and temperature", self.opts.units.wind_unit());
-                (caption, hhmm(w.value.as_ref().map(|(_, g)| g.valid)))
-            }
+        let step = self.step.get();
+        let ts = self.shown_time();
+        let when = match step {
+            NOW => "Now".to_string(),
+            s if s > NOW => format!("In {} h", s - NOW),
+            _ => format_age(ts, self.now()),
         };
+        let latest = |l: &Latest| format_hhmm(l.ts, off);
+        let source = match self.fill.get() {
+            Fill::Precip if step == NOW => self
+                .radar
+                .borrow()
+                .value
+                .as_ref()
+                .map(|(_, l)| format!("radar {}", latest(l))),
+            Fill::Precip if step < NOW => Some("radar".into()),
+            Fill::Clouds if step == NOW => self
+                .satellite
+                .borrow()
+                .value
+                .as_ref()
+                .map(|(g, l)| format!("{} {}", g.name(), latest(l))),
+            // The analysis day is a UTC date
+            Fill::Smoke if step <= NOW => self.smoke.borrow().value.as_ref().map(|k| match k.window() {
+                Some((a, b)) => format!(
+                    "seen {} {} to {}",
+                    format_day_short(a, off),
+                    format_hhmm(a, off),
+                    format_hhmm(b, off)
+                ),
+                None => format!("seen {} (UTC day)", format_day_short(k.day, 0)),
+            }),
+            Fill::Smoke => Some("PM2.5 forecast, µg/m³".into()),
+            _ if step > NOW => Some("forecast".into()),
+            _ => None,
+        };
+        let caption = source.map_or(when.clone(), |s| format!("{when} · {s}"));
         ui.caption.set_label(&caption);
-        ui.time.set_label(&time);
-        ui.time.set_visible(!time.is_empty());
+        ui.time.set_label(&format_hhmm(ts, off));
+        ui.slider
+            .update_property(&[gtk::accessible::Property::ValueText(&format!(
+                "{}, {caption}",
+                format_hhmm(ts, off)
+            ))]);
+        ui.about
+            .set_label(match (ui.streaks_btn.is_active(), ui.gusts_btn.is_active()) {
+                (true, true) => "Streaks move with the wind. Thin ones are gusts.",
+                (true, false) => "Streaks move with the wind. Longer is stronger.",
+                (false, true) => "Thin streaks move at gust speed.",
+                (false, false) => "Pick a color or turn on the wind in Layers.",
+            });
 
-        ui.card.set_visible(self.pin.get().is_some());
-        if let Some((lat, lon)) = self.pin.get() {
-            let side =
-                |v: f64, pos: char, neg: char| format!("{:.2}° {}", v.abs(), if v < 0.0 { neg } else { pos });
-            ui.card_place
-                .set_label(&format!("{}, {}", side(lat, 'N', 'S'), side(lon, 'E', 'W')));
-            ui.card_reading.set_label(&self.reading(lat, lon));
-        }
-        if shown != (ui.status.is_visible(), ui.card.is_visible()) {
-            // Names and readings move out from under a card
-            self.overlay_dirty.set(true);
-        }
+        let words = self
+            .pin
+            .get()
+            .map(|(lat, lon)| self.reading(lat, lon).join(", "))
+            .unwrap_or_default();
+        ui.canvas
+            .update_property(&[gtk::accessible::Property::Description(&words)]);
     }
 
-    /// The layer's value at a point, in words. Says so when it is not known.
-    fn reading(&self, lat: f64, lon: f64) -> String {
+    /// Wind at a point in words, when it is on show.
+    fn wind_words(&self, model: Option<&Grid<Reading>>, lat: f64, lon: f64) -> Option<String> {
+        if !self.wind_on() && self.fill.get() != Fill::Speed {
+            return None;
+        }
         let units = self.opts.units;
-        match self.layer.get() {
-            Layer::Radar => {
+        let Some(r) = model.and_then(|g| g.at(lat, lon)) else {
+            return Some("Wind not loaded here".into());
+        };
+        let mut s = if r.wind_kmh < 3.0 {
+            "Calm".to_string()
+        } else {
+            let from = deg_to_cardinal(r.from_deg.round() as u16 % 360);
+            format!("{from} {:.0} {}", units.wind(r.wind_kmh), units.wind_unit())
+        };
+        if self.ui.gusts_btn.is_active() || units.wind(r.gust_kmh) - units.wind(r.wind_kmh) >= 5.0 {
+            s += &format!(", gusts {:.0}", units.wind(r.gust_kmh));
+        }
+        Some(s)
+    }
+
+    /// Everything on show at a point, a line each: the color, the wind, then alerts. Says so when a value is
+    /// not known.
+    fn reading(&self, lat: f64, lon: f64) -> Vec<String> {
+        let model = self.model_at(self.shown_time());
+        let mut lines: Vec<String> = [
+            self.fill_words(model.as_ref(), lat, lon),
+            self.wind_words(model.as_ref(), lat, lon),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let alerts = self.alerts_at(lat, lon);
+        if let Some(a) = alerts.first() {
+            lines.push(match alerts.len() {
+                1 => format!("{} ›", a.alert.event),
+                n => format!("{} +{} ›", a.alert.event, n - 1),
+            });
+        }
+        if lines.is_empty() {
+            lines.push("Nothing to read here".into());
+        }
+        lines
+    }
+
+    /// Alerts on show that cover a point, most serious first.
+    fn alerts_at(&self, lat: f64, lon: f64) -> Vec<MapAlert> {
+        if !self.ui.alerts_btn.is_active() {
+            return Vec::new();
+        }
+        self.alerts.borrow().value.as_ref().map_or(Vec::new(), |a| {
+            a.at(lat, lon, self.now())
+                .into_iter()
+                .filter(|a| self.alert_shown(&a.alert))
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn fill_words(&self, model: Option<&Grid<Reading>>, lat: f64, lon: f64) -> Option<String> {
+        let units = self.opts.units;
+        let here = model.and_then(|g| g.at(lat, lon));
+        if !self.fill_ready() {
+            return None;
+        }
+        Some(match self.fill.get() {
+            Fill::None | Fill::Speed => return None,
+            Fill::Precip if !self.radar_shown() => match here.and_then(|r| Some((r.precip_mm?, r.kind()))) {
+                None => "Forecast not loaded here".into(),
+                Some((mm, _)) if mm < 0.1 => "Dry".into(),
+                Some((mm, kind)) => format!("{}, {}", kind.noun(), units.format_precip_rate(mm)),
+            },
+            Fill::Precip => {
                 if !self.sector().bounds().contains(lat, lon) {
-                    return "Outside radar coverage".into();
+                    return Some("Outside radar coverage".into());
                 }
                 match self.sample(lat, lon) {
                     None => "Radar not loaded here".into(),
-                    Some(0) => "No radar echo".into(),
+                    Some(0) => "No precipitation on radar".into(),
                     Some(i) => {
                         let d = imagery::dbz(i);
-                        format!("{d:.0} dBZ, {}", imagery::dbz_word(d))
+                        // Radar cannot tell the kind, so this is the model's word
+                        let kind = here.map_or(String::new(), |r| {
+                            format!(", likely {}", r.kind().noun().to_lowercase())
+                        });
+                        format!("{d:.0} dBZ, {}{kind}", imagery::dbz_word(d))
                     }
                 }
             }
-            Layer::Satellite => match self.sample(lat, lon) {
+            Fill::Clouds => match self.sample(lat, lon) {
                 None => "Satellite not loaded here".into(),
                 Some(0) => "Clear or low cloud".into(),
                 Some(b) => format!(
@@ -1547,30 +2129,38 @@ impl MapView {
                     units.temp_unit()
                 ),
             },
-            Layer::Smoke => match &self.smoke.borrow().value {
+            Fill::Smoke if self.step.get() > NOW => {
+                let f = self.particles.borrow();
+                let v = f
+                    .value
+                    .as_ref()
+                    .and_then(|(_, s)| s.at_time(self.shown_time())?.at(lat, lon));
+                match v {
+                    None => "Smoke forecast not loaded here".into(),
+                    Some(v) => {
+                        let level = SmokeDensity::ALL
+                            .into_iter()
+                            .zip(draw::PARTICLES)
+                            .rfind(|(_, from)| v >= *from);
+                        let word = level.map_or("Clean air".into(), |(d, _)| {
+                            format!("{} smoke or haze", d.label())
+                        });
+                        format!("{word}, PM2.5 {v:.0}")
+                    }
+                }
+            }
+            Fill::Smoke => match &self.smoke.borrow().value {
                 None => "Smoke analysis not loaded".into(),
                 Some(s) => match s.densest_at(lat, lon) {
                     Some(d) => format!("{} smoke overhead", d.label()),
                     None => "No smoke seen here".into(),
                 },
             },
-            Layer::Wind => match self.wind.borrow().value.as_ref().map(|(_, g)| g.at(lat, lon)) {
-                Some(Some(w)) => {
-                    let mut s = format!("About {:.0}{}, ", units.temp(w.temp_c), units.temp_unit());
-                    s += &if w.wind_kmh < 3.0 {
-                        "calm".to_string()
-                    } else {
-                        let from = deg_to_cardinal(w.from_deg.round() as u16 % 360);
-                        format!("{from} {:.0} {}", units.wind(w.wind_kmh), units.wind_unit())
-                    };
-                    if units.wind(w.gust_kmh) - units.wind(w.wind_kmh) >= 5.0 {
-                        s += &format!(", gusts {:.0}", units.wind(w.gust_kmh));
-                    }
-                    s
-                }
-                _ => "Wind not loaded here".into(),
+            Fill::Temp => match here {
+                None => "Temperature not loaded here".into(),
+                Some(r) => format!("{:.0}{}", units.temp(r.temp_c), units.temp_unit()),
             },
-        }
+        })
     }
 
     /// The raster reading under a point, if its tile has loaded.
@@ -1590,7 +2180,7 @@ impl MapView {
         let s = spots
             .iter()
             .find(|s| (s.left..s.left + s.size).contains(&x) && (s.top..s.top + s.size).contains(&y))?;
-        let key = self.raster_job(s, self.frame.get())?.key();
+        let key = self.raster_job(s, self.step.get().min(NOW))?.key();
         let tiles = self.tiles.borrow();
         let t = tiles.get(&key)?;
         let (w, h) = (t.texture.width() as usize, t.texture.height() as usize);
@@ -1601,21 +2191,58 @@ impl MapView {
             .copied()
     }
 
-    /// A tap: mark the point, read the layer there, and open any alerts that cover it.
+    /// Wait for the second press before inspecting a point.
+    fn tap(self: &Rc<Self>, x: f64, y: f64) {
+        self.tapped.set(Some((x, y)));
+        let w = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(DOUBLE_TAP, move || {
+            with(&w, |m| {
+                m.tap_wait.take();
+                m.tapped.take();
+                m.inspect(x, y);
+            });
+        });
+        self.tap_wait.replace(Some(id));
+    }
+
+    /// Marks a point and reads what is on show there. Tapping the pin removes it, and tapping its reading
+    /// opens the alerts it names.
     fn inspect(self: &Rc<Self>, x: f64, y: f64) {
-        let (lat, lon) = self.view.get().to_lat_lon(x, y);
-        self.pin.set(Some((lat, lon)));
+        self.touched.set(Instant::now());
+        let v = self.view.get();
+        if let Some((lat, lon)) = self.pin.get() {
+            let (px, py) = v.to_screen(lat, lon);
+            let on_pin = (x - px).hypot(y - py) < 22.0;
+            let on_label = self.overlay.borrow().as_ref().is_some_and(|o| {
+                let (l, t, w, _) = draw::placed(&o.view, &v, MARGIN);
+                let k = w / (o.view.w + MARGIN * 2.0);
+                o.pin_label.is_some_and(|b| {
+                    (l + b.0 * k..=l + b.2 * k).contains(&x) && (t + b.1 * k..=t + b.3 * k).contains(&y)
+                })
+            });
+            if on_label && !on_pin && self.open_pin_alerts() {
+                return;
+            }
+            if on_pin || on_label {
+                self.pin.set(None);
+                self.overlay_dirty.set(true);
+                self.refresh();
+                return;
+            }
+        }
+        self.pin.set(Some(v.to_lat_lon(x, y)));
         self.overlay_dirty.set(true);
         self.refresh();
-        if !self.ui.alerts_btn.is_active() {
-            return;
-        }
-        let hits: Vec<MapAlert> = match &self.alerts.borrow().value {
-            Some(a) => a.at(lat, lon, self.now()).into_iter().cloned().collect(),
-            None => return,
-        };
+    }
+
+    /// Opens the details of the alerts at the pin, if there are any.
+    fn open_pin_alerts(&self) -> bool {
+        let hits = self
+            .pin
+            .get()
+            .map_or(Vec::new(), |(lat, lon)| self.alerts_at(lat, lon));
         if hits.is_empty() {
-            return;
+            return false;
         }
         if hits.iter().all(|a| a.detailed) {
             let alerts: Vec<Alert> = hits.into_iter().map(|a| a.alert).collect();
@@ -1624,6 +2251,7 @@ impl MapView {
             self.queue.borrow_mut().push_front(Job::Details(hits));
             self.pump();
         }
+        true
     }
 
     // ---- Drawing ----
@@ -1639,31 +2267,109 @@ impl MapView {
         );
         let scale = self.base_scale();
         for s in v.tiles(v.tile_zoom(10)) {
-            self.paint_tile(snap, &s, &|z, x, y| Some(base_key(z, x, y, dark, scale)));
+            self.paint_tile_as(snap, &s, &|z, x, y| Some(base_key(z, x, y, dark, scale)), None);
         }
-        let frame = self.frame.get();
-        for s in self.raster_spots() {
-            let drawn = self.paint_tile(snap, &s, &|z, x, y| {
-                let spot = TileSpot { z, x, y, ..s };
-                Some(self.raster_job(&spot, frame)?.key())
-            });
-            if !drawn {
-                // A gap must not look like clear sky
-                snap.append_color(
-                    &gdk::RGBA::new(0.5, 0.5, 0.55, 0.22),
-                    &rect(s.left, s.top, s.size, s.size),
-                );
+        let radar = self.radar_shown();
+        let spots = self.raster_spots();
+        // Radar is drawn once per kind of precipitation, each through a mask of where that kind falls
+        if radar && !spots.is_empty() {
+            let (mask_view, masks) = self.kind_masks(&v);
+            let (x, y, w, h) = draw::placed(&mask_view, &v, MARGIN);
+            for (i, (kind, mask)) in masks.iter().enumerate() {
+                if let Some(mask) = mask {
+                    snap.push_mask(gsk::MaskMode::Alpha);
+                    snap.append_scaled_texture(mask, gsk::ScalingFilter::Linear, &rect(x, y, w, h));
+                    snap.pop();
+                }
+                for spot in &spots {
+                    self.paint_raster(snap, spot, Some(*kind), i == 0);
+                }
+                if mask.is_some() {
+                    snap.pop();
+                }
+            }
+        } else {
+            for spot in &spots {
+                self.paint_raster(snap, spot, None, true);
             }
         }
-        self.paint_overlay(snap, &v);
+        self.draw_overlay(&v);
+        let overlay = self.overlay.borrow();
+        if let Some(o) = overlay.as_ref() {
+            let (x, y, w, h) = draw::placed(&o.view, &v, MARGIN);
+            snap.append_texture(&o.under, &rect(x, y, w, h));
+        }
+        if self.wind_on()
+            && let Some((_, field)) = self.flow_field.borrow().as_ref()
+        {
+            let labels: Vec<_> = overlay.as_ref().map_or(Vec::new(), |o| {
+                let (x, y, w, _) = draw::placed(&o.view, &v, MARGIN);
+                let k = w / (o.view.w + MARGIN * 2.0);
+                o.labels
+                    .iter()
+                    .map(|b| (x + b.0 * k, y + b.1 * k, x + b.2 * k, y + b.3 * k))
+                    .collect()
+            });
+            let look = Look {
+                view: v,
+                dark,
+                scale,
+                streaks: self.ui.streaks_btn.is_active(),
+                gusts: self.ui.gusts_btn.is_active(),
+                still: !map_wind::animated(&self.ui.canvas),
+                labels: &labels,
+            };
+            self.flow.borrow_mut().paint(snap, &look, field);
+        }
+        if let Some(o) = overlay.as_ref() {
+            let (x, y, w, h) = draw::placed(&o.view, &v, MARGIN);
+            snap.append_texture(&o.over, &rect(x, y, w, h));
+        }
+    }
+
+    fn kind_masks(&self, v: &Viewport) -> (Viewport, Rc<Masks>) {
+        let at = self.shown_time().div_euclid(300);
+        if let Some((view, time, masks)) = self.masks.borrow().as_ref()
+            && *time == at
+            && (view.zoom - v.zoom).abs() < 0.4
+            && covers_view(view, v)
+        {
+            return (*view, masks.clone());
+        }
+        let masks: Rc<Masks> = Rc::new(
+            draw::kind_masks(self.model_at(self.shown_time()).as_ref(), &draw::grown(v, MARGIN))
+                .into_iter()
+                .map(|(k, m)| (k, m.map(|m| m.texture())))
+                .collect(),
+        );
+        self.masks.replace(Some((*v, at, masks.clone())));
+        (*v, masks)
+    }
+
+    /// One radar or satellite tile. `first` is false for the second and later kinds of a masked radar.
+    fn paint_raster(&self, snap: &gtk::Snapshot, s: &TileSpot, kind: Option<PrecipKind>, first: bool) {
+        let frame = self.step.get().min(NOW);
+        let key = |z, x, y| {
+            let spot = TileSpot { z, x, y, ..*s };
+            Some(self.raster_job(&spot, frame)?.key())
+        };
+        if !self.paint_tile_as(snap, s, &key, kind) && (first || kind.is_some()) {
+            // A gap must not look like clear sky
+            snap.append_color(
+                &gdk::RGBA::new(0.5, 0.5, 0.55, 0.22),
+                &rect(s.left, s.top, s.size, s.size),
+            );
+        }
     }
 
     /// Draws a tile, or the matching part of a coarser one until it arrives.
-    fn paint_tile(
+    /// Radar is coloured for `kind`.
+    fn paint_tile_as(
         &self,
         snap: &gtk::Snapshot,
         s: &TileSpot,
         key: &dyn Fn(u8, u32, u32) -> Option<String>,
+        kind: Option<PrecipKind>,
     ) -> bool {
         let px = f64::from(self.ui.canvas.scale_factor());
         // Edges on whole device pixels leave no seams
@@ -1682,8 +2388,9 @@ impl MapView {
             // texture is drawn that much larger and clipped to its place
             let edge = s.size * n / f64::from(tile.texture.width());
             snap.push_clip(&area);
+            let tinted = kind.map(|k| tile.for_kind(k, self.dark.get()));
             snap.append_scaled_texture(
-                &tile.texture,
+                tinted.as_ref().unwrap_or(&tile.texture),
                 gsk::ScalingFilter::Linear,
                 &rect(
                     s.left - part(s.x) - edge / 2.0,
@@ -1701,73 +2408,183 @@ impl MapView {
     /// Areas under the floating buttons and cards, in map pixels.
     fn covered(&self) -> Vec<(f64, f64, f64, f64)> {
         let ui = &self.ui;
-        [
-            ui.side.upcast_ref::<gtk::Widget>(),
-            ui.status.upcast_ref(),
-            ui.card.upcast_ref(),
-        ]
-        .into_iter()
-        .filter(|w| w.is_visible())
-        .filter_map(|w| w.compute_bounds(&ui.canvas))
-        .map(|b| {
-            let (x, y) = (f64::from(b.x()), f64::from(b.y()));
-            (x, y, x + f64::from(b.width()), y + f64::from(b.height()))
-        })
-        .collect()
+        [ui.side.upcast_ref::<gtk::Widget>(), ui.status.upcast_ref()]
+            .into_iter()
+            .filter(|w| w.is_visible())
+            .filter_map(|w| w.compute_bounds(&ui.canvas))
+            .map(|b| {
+                let (x, y) = (f64::from(b.x()), f64::from(b.y()));
+                (x, y, x + f64::from(b.width()), y + f64::from(b.height()))
+            })
+            .collect()
     }
 
-    /// Borders, hazards, wind, and names are drawn once with a margin and then moved as one texture.
-    fn paint_overlay(&self, snap: &gtk::Snapshot, v: &Viewport) {
+    /// Colors, borders, hazards, and names are drawn once with a margin and then moved as textures.
+    fn draw_overlay(&self, v: &Viewport) {
+        let ts = self.shown_time();
+        let at = ts.div_euclid(300);
         let fresh = self.overlay.borrow().as_ref().is_some_and(|o| {
             let same_size = (o.view.w, o.view.h) == (v.w, v.h);
             let near = if self.moving.get() {
-                (o.view.zoom - v.zoom).abs() < 0.4 && draw::drift(&o.view, v) < MARGIN * 0.8
+                (o.view.zoom - v.zoom).abs() < 0.4 && covers_view(&o.view, v)
             } else {
-                o.view == *v
+                o.settled && o.view == *v
             };
-            same_size && near && !self.overlay_dirty.get() && o.until.is_none_or(|t| self.now() <= t)
+            same_size
+                && near
+                && o.at == at
+                && !self.overlay_dirty.get()
+                && o.until.is_none_or(|t| self.now() <= t)
         });
-        if !fresh {
-            let (alerts, smoke, wind) = (self.alerts.borrow(), self.smoke.borrow(), self.wind.borrow());
-            let big = draw::grown(v, MARGIN);
-            let scene = Scene {
-                view: big,
-                dark: self.dark.get(),
-                units: self.opts.units,
-                layer: self.layer.get(),
-                now: self.now(),
-                alerts: alerts.value.as_ref().filter(|_| self.ui.alerts_btn.is_active()),
-                smoke: smoke.value.as_ref(),
-                wind: wind.value.as_ref().map(|(_, g)| g),
-                coverage: (self.layer.get() == Layer::Radar).then(|| self.sector().bounds()),
-                place: (&self.opts.place.name, self.opts.place.lat, self.opts.place.lon),
-                pin: self.pin.get(),
-                margin: MARGIN,
-                settled: !self.moving.get(),
-                covered: self.covered(),
-            };
-            let until = scene.alerts.and_then(|a| a.next_expiry(scene.now));
-            let scale = f64::from(self.ui.canvas.scale_factor());
-            let painted = draw::paint_pixels(big.w, big.h, scale, |cr| draw::overlay(cr, &scene));
-            if let Some((data, w, h, stride)) = painted {
-                self.overlay_dirty.set(false);
-                self.overlay.replace(Some(Overlay {
-                    texture: texture(&Pixels {
-                        data,
-                        w,
-                        h,
-                        stride,
-                        values: None,
-                    }),
-                    view: *v,
-                    until,
-                }));
+        if fresh {
+            return;
+        }
+        let (alerts, smoke, particles) = (self.alerts.borrow(), self.smoke.borrow(), self.particles.borrow());
+        let alerts = alerts.value.as_ref().filter(|_| self.ui.alerts_btn.is_active());
+        let model = self.model_at(ts);
+        let fill = self.fill.get();
+        let past = self.step.get() <= NOW;
+        let particles = particles.value.as_ref().and_then(|(_, s)| s.at_time(ts));
+        let place = &self.opts.place;
+        let mut lines = Vec::new();
+        // The place carries its own reading once there is one
+        if let Some(r) = model.as_ref().and_then(|g| g.at(place.lat, place.lon)) {
+            lines.extend(self.wind_words(model.as_ref(), place.lat, place.lon));
+            if fill == Fill::Temp {
+                lines.push(format!(
+                    "{:.0}{}",
+                    self.opts.units.temp(r.temp_c),
+                    self.opts.units.temp_unit()
+                ));
             }
         }
-        if let Some(o) = self.overlay.borrow().as_ref() {
-            let (x, y, w, h) = draw::placed(&o.view, v, MARGIN);
-            snap.append_texture(&o.texture, &rect(x, y, w, h));
+        let big = draw::grown(v, MARGIN);
+        let scene = Scene {
+            view: big,
+            dark: self.dark.get(),
+            fill,
+            alerts: alerts.map_or(Vec::new(), |a| {
+                a.alerts.iter().filter(|a| self.alert_shown(&a.alert)).collect()
+            }),
+            smoke: smoke.value.as_ref().filter(|_| fill == Fill::Smoke && past),
+            particles: particles.as_ref().filter(|_| fill == Fill::Smoke && !past),
+            model: model.as_ref().filter(|_| fill != Fill::Precip || !past),
+            coverage: self.radar_shown().then(|| self.sector().bounds()),
+            place: (&place.name, place.lat, place.lon),
+            lines,
+            pin: self
+                .pin
+                .get()
+                .map(|(lat, lon)| (lat, lon, self.reading(lat, lon))),
+            margin: MARGIN,
+            settled: !self.moving.get(),
+            covered: self.covered(),
+        };
+        let until = alerts.and_then(|a| a.next_expiry(self.now()));
+        // During motion a logical-resolution texture is enough. Restore full detail at rest.
+        let scale = if scene.settled {
+            f64::from(self.ui.canvas.scale_factor())
+        } else {
+            1.0
+        };
+        let sheet = |draw: &mut dyn FnMut(&gtk::cairo::Context) -> Result<(), gtk::cairo::Error>| {
+            let (data, w, h, stride) = draw::paint_pixels(big.w, big.h, scale, draw)?;
+            let px = Pixels {
+                data,
+                w,
+                h,
+                stride,
+                values: None,
+            };
+            Some(px.texture())
+        };
+        let (mut labels, mut pin_label) = (Vec::new(), None);
+        let under = sheet(&mut |cr| draw::under(cr, &scene));
+        let over = sheet(&mut |cr| {
+            (labels, pin_label) = draw::over(cr, &scene)?;
+            Ok(())
+        });
+        if let (Some(under), Some(over)) = (under, over) {
+            self.overlay_dirty.set(false);
+            self.overlay.replace(Some(Overlay {
+                under,
+                over,
+                pin_label,
+                labels,
+                view: *v,
+                settled: scene.settled,
+                at,
+                until,
+            }));
         }
+    }
+
+    /// Under the slider: when the color has data, when an alert applies to the place, and the hours.
+    fn paint_hours(&self, cr: &gtk::cairo::Context) -> Result<(), gtk::cairo::Error> {
+        let s = &self.ui.slider;
+        let (trough, (a, b)) = (s.range_rect(), s.slider_range());
+        let thumb = f64::from(b - a);
+        let left = f64::from(trough.x()) + thumb / 2.0;
+        let wide = f64::from(trough.width()) - thumb;
+        if wide <= 0.0 {
+            return Ok(());
+        }
+        let x = |step: f64| left + step / LAST as f64 * wide;
+        let (ink, _) = draw::ink(self.dark.get());
+        let bar = |from: f64, to: f64, y: f64, h: f64| {
+            cr.rectangle(x(from), y, (x(to) - x(from)).max(3.0), h);
+            cr.fill()
+        };
+        cr.set_source_rgba(ink.0, ink.1, ink.2, 0.6);
+        let (from, to) = self.has();
+        if from == to {
+            bar(from as f64 - 0.4, to as f64 + 0.4, 0.0, 2.0)?;
+        } else {
+            bar(from as f64, to as f64, 0.0, 2.0)?;
+        }
+        if self.ui.alerts_btn.is_active()
+            && let Some(alerts) = &self.alerts.borrow().value
+        {
+            let place = &self.opts.place;
+            // Most serious last, so its colour is the one that shows
+            for a in alerts.at(place.lat, place.lon, self.now()).into_iter().rev() {
+                let end = a.alert.ends.map_or(LAST as f64, |t| self.step_at(t));
+                let start = self.step_at(a.alert.onset);
+                if start < LAST as f64 {
+                    let c = draw::hazard_color(&a.alert.event, self.dark.get());
+                    cr.set_source_rgb(c.0, c.1, c.2);
+                    bar(start, end, 0.0, 3.0)?;
+                }
+            }
+        }
+
+        let layout = pangocairo::functions::create_layout(cr);
+        let mut font = gtk::pango::FontDescription::from_string("Adwaita Sans, sans-serif");
+        font.set_absolute_size(11.5 * f64::from(gtk::pango::SCALE));
+        layout.set_font_description(Some(&font));
+        cr.set_source_rgba(ink.0, ink.1, ink.2, 0.85);
+        let full = f64::from(self.ui.hours.width());
+        let mut last = f64::MIN;
+        let mut put = |text: &str, at: f64| {
+            layout.set_text(text);
+            let w = f64::from(layout.pixel_size().0);
+            let l = (at - w / 2.0).clamp(0.0, (full - w).max(0.0));
+            if l > last + 8.0 {
+                cr.move_to(l, 5.0);
+                pangocairo::functions::show_layout(cr, &layout);
+                last = l + w;
+            }
+        };
+        let off = self.opts.utc_offset_sec;
+        put("2 h ago", x(0.0));
+        put("Now", x(NOW as f64));
+        for step in NOW + 1..=LAST {
+            let t = self.time_of(step);
+            if to_local(t, off).hour.is_multiple_of(6) {
+                put(&format_hhmm(t, off), x(step as f64));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1776,42 +2593,56 @@ impl MapView {
 pub mod look {
     use super::*;
 
-    pub fn layer(name: &str) -> Layer {
-        Layer::ALL
+    pub fn fill(name: &str) -> Fill {
+        Fill::ALL
             .into_iter()
-            .find(|l| l.label().eq_ignore_ascii_case(name))
-            .unwrap_or(Layer::Radar)
+            .find(|f| f.label().eq_ignore_ascii_case(name))
+            .unwrap_or(Fill::None)
     }
 
-    /// `WEATHER_LOOK_TAP=lat,lon` taps the map; `WEATHER_LOOK_LEAK` works it hard and then closes it.
-    pub(super) fn script(map: &Rc<MapView>, dialog: &adw::Dialog) {
+    /// `WEATHER_LOOK_STEP` moves the time slider and `WEATHER_LOOK_GUSTS` turns gusts on.
+    /// `WEATHER_LOOK_MENU` opens the layers menu.
+    /// `WEATHER_LOOK_TAP=lat,lon` taps the map, and `WEATHER_LOOK_OPEN` then opens the alerts there; `WEATHER_LOOK_LEAK` works it hard and then closes it.
+    pub(super) fn script(map: &Rc<MapView>, layers: &gtk::MenuButton, close: Rc<dyn Fn()>) {
         let weak = Rc::downgrade(map);
+        if let Some(step) = std::env::var("WEATHER_LOOK_STEP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
+            map.ui.slider.set_value(step);
+        }
+        map.ui
+            .gusts_btn
+            .set_active(std::env::var_os("WEATHER_LOOK_GUSTS").is_some());
+        if std::env::var_os("WEATHER_LOOK_MENU").is_some() {
+            let layers = layers.clone();
+            glib::timeout_add_local_once(Duration::from_millis(900), move || layers.popup());
+        }
         if let Ok(at) = std::env::var("WEATHER_LOOK_TAP") {
             let at: Vec<f64> = at.split(',').filter_map(|n| n.parse().ok()).collect();
             glib::timeout_add_local_once(Duration::from_millis(900), move || {
                 with(&weak, |m| {
                     let (x, y) = m.view.get().to_screen(at[0], at[1]);
                     m.inspect(x, y);
+                    if std::env::var_os("WEATHER_LOOK_OPEN").is_some() {
+                        m.open_pin_alerts();
+                    }
                 });
             });
         } else if std::env::var_os("WEATHER_LOOK_LEAK").is_some() {
-            let dialog = dialog.downgrade();
             glib::timeout_add_local_once(Duration::from_millis(300), move || {
                 with(&weak, |m| {
                     m.toggle_play();
                     m.zoom_by(1.0, None);
-                    m.inspect(20.0, 20.0);
+                    m.tap(20.0, 20.0);
+                    m.tap(200.0, 200.0);
                 });
             });
-            glib::timeout_add_local_once(Duration::from_millis(900), move || {
-                if let Some(d) = dialog.upgrade() {
-                    d.close();
-                }
-            });
+            glib::timeout_add_local_once(Duration::from_millis(900), move || close());
         }
     }
 
-    /// Proves that closing the dialog frees the whole map.
+    /// Proves that closing the page frees the whole map.
     impl Drop for MapView {
         fn drop(&mut self) {
             if std::env::var_os("WEATHER_LOOK_LEAK").is_some() {

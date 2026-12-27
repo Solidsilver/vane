@@ -1,7 +1,7 @@
-//! Vector map overlays: NWS hazard areas, NOAA smoke plumes, and an Open-Meteo wind and temperature grid.
+//! Vector map overlays: NWS hazard areas and NOAA smoke plumes.
 use crate::cache::Cache;
 use crate::imagery::{fetch_cached, http_get};
-use crate::map::{Bounds, Shape, Viewport, parse_geometry, project};
+use crate::map::{Bounds, Shape, parse_geometry};
 use crate::model::{Alert, AlertSeverity};
 use crate::nws::parse_alert_feature;
 use crate::time::{days_from_civil, now_unix, parse_iso8601, to_local};
@@ -476,167 +476,10 @@ fn parse_hms_time(s: &str) -> Option<i64> {
     Some(days * 86_400 + time / 100 * 3600 + time % 100 * 60)
 }
 
-// ---- Open-Meteo wind and temperature grid ----
-
-pub const GRID: usize = 5;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WindPoint {
-    pub lat: f64,
-    pub lon: f64,
-    pub temp_c: f64,
-    pub wind_kmh: f64,
-    pub gust_kmh: f64,
-    /// Where the wind comes from.
-    pub from_deg: f64,
-}
-
-/// `GRID`×`GRID` model readings, north-west first, evenly spaced on the map.
-#[derive(Debug, Clone)]
-pub struct WindGrid {
-    pub points: Vec<Option<WindPoint>>,
-    /// Corner grid points in world coordinates (x0, y0, x1, y1).
-    pub frame: (f64, f64, f64, f64),
-    pub valid: i64,
-    pub error: Option<String>,
-}
-
-/// Grid positions across the viewport, rounded to 0.01° so requests repeat and stay approximate.
-pub fn grid_points(v: &Viewport) -> Vec<(f64, f64)> {
-    let at = |i: usize, len: f64| (i as f64 + 0.5) / GRID as f64 * len;
-    let r = |d: f64| (d * 100.0).round() / 100.0;
-    (0..GRID * GRID)
-        .map(|i| {
-            let (lat, lon) = v.to_lat_lon(at(i % GRID, v.w), at(i / GRID, v.h));
-            (r(lat), r(lon))
-        })
-        .collect()
-}
-
-pub fn wind_url(points: &[(f64, f64)]) -> String {
-    let join = |f: fn(&(f64, f64)) -> f64| {
-        points
-            .iter()
-            .map(|p| format!("{:.2}", f(p)))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}\
-         &current=temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m&timezone=GMT&timeformat=unixtime",
-        join(|p| p.0),
-        join(|p| p.1)
-    )
-}
-
-pub fn fetch_wind(cache: Option<&Cache>, points: &[(f64, f64)]) -> Result<WindGrid, String> {
-    let url = wind_url(points);
-    let key = format!("wind:{:?}{:?}", points.first(), points.last());
-    let got = fetch_cached(cache, &key, &url, 900, |b| {
-        serde_json::from_slice(b).is_ok_and(|v| parse_wind(&v, points).is_ok())
-    })?;
-    let v = serde_json::from_slice(&got.bytes).map_err(|_| "Unexpected reply from server".to_string())?;
-    let mut grid = parse_wind(&v, points)?;
-    grid.error = got.error;
-    Ok(grid)
-}
-
-/// Open-Meteo answers several coordinates with an array in request order.
-pub fn parse_wind(v: &Value, asked: &[(f64, f64)]) -> Result<WindGrid, String> {
-    if let Some(reason) = v["reason"].as_str() {
-        return Err(reason.to_string());
-    }
-    let list = v
-        .as_array()
-        .filter(|l| l.len() == asked.len() && l.len() == GRID * GRID)
-        .ok_or("Unexpected reply from server")?;
-    let points: Vec<Option<WindPoint>> = list
-        .iter()
-        .zip(asked)
-        .map(|(p, &(lat, lon))| {
-            let n = |k: &str| p["current"][k].as_f64();
-            let wind_kmh = n("wind_speed_10m")?;
-            Some(WindPoint {
-                lat,
-                lon,
-                temp_c: n("temperature_2m")?,
-                wind_kmh,
-                gust_kmh: n("wind_gusts_10m").unwrap_or(wind_kmh),
-                from_deg: n("wind_direction_10m")?,
-            })
-        })
-        .collect();
-    let valid = list
-        .iter()
-        .filter_map(|p| p["current"]["time"].as_i64())
-        .min()
-        .ok_or("Unexpected reply from server")?;
-    if points.iter().all(Option::is_none) {
-        return Err("No model data here".into());
-    }
-    let ((x0, y0), (x1, y1)) = (
-        project(asked[0].0, asked[0].1),
-        project(asked[asked.len() - 1].0, asked[asked.len() - 1].1),
-    );
-    Ok(WindGrid {
-        points,
-        // Unwrapped, so a grid across the date line still runs west to east
-        frame: (x0, y0, if x1 < x0 { x1 + 1.0 } else { x1 }, y1),
-        valid,
-        error: None,
-    })
-}
-
-impl WindGrid {
-    /// Bilinear reading between grid points, or `None` outside the grid or next to a gap.
-    pub fn at(&self, lat: f64, lon: f64) -> Option<WindPoint> {
-        let (x0, y0, x1, y1) = self.frame;
-        if (x1 - x0).abs() < 1e-9 || (y1 - y0).abs() < 1e-9 {
-            return None;
-        }
-        let (x, y) = project(lat, lon);
-        // The copy of the world nearest the grid, so a point just past the western edge stays there
-        let x = x - (x - (x0 + x1) / 2.0).round();
-        let last = (GRID - 1) as f64;
-        let (gx, gy) = ((x - x0) / (x1 - x0) * last, (y - y0) / (y1 - y0) * last);
-        if !(-0.51..=last + 0.51).contains(&gx) || !(-0.51..=last + 0.51).contains(&gy) {
-            return None;
-        }
-        let (gx, gy) = (gx.clamp(0.0, last), gy.clamp(0.0, last));
-        let (c, r) = ((gx as usize).min(GRID - 2), (gy as usize).min(GRID - 2));
-        let (fx, fy) = (gx - c as f64, gy - r as f64);
-        let mut sum = [0.0; 4];
-        for (dr, dc, weight) in [
-            (0, 0, (1.0 - fx) * (1.0 - fy)),
-            (0, 1, fx * (1.0 - fy)),
-            (1, 0, (1.0 - fx) * fy),
-            (1, 1, fx * fy),
-        ] {
-            let p = self.points[(r + dr) * GRID + c + dc]?;
-            let a = p.from_deg.to_radians();
-            // Average the wind as a vector, so 350° and 10° give 0°
-            for (s, v) in
-                sum.iter_mut()
-                    .zip([p.temp_c, p.wind_kmh * a.sin(), p.wind_kmh * a.cos(), p.gust_kmh])
-            {
-                *s += v * weight;
-            }
-        }
-        let [temp_c, u, v, gust_kmh] = sum;
-        Some(WindPoint {
-            lat,
-            lon,
-            temp_c,
-            wind_kmh: u.hypot(v),
-            gust_kmh,
-            from_deg: u.atan2(v).to_degrees().rem_euclid(360.0),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::map::Viewport;
     use serde_json::json;
 
     fn square(w: f64, s: f64, e: f64, n: f64) -> Value {
@@ -718,62 +561,11 @@ mod tests {
         assert!(parse_smoke_kml("<kml><Document/></kml>").is_empty());
     }
 
-    fn grid_json(points: &[(f64, f64)], edit: impl Fn(usize, &mut Value)) -> Value {
-        points
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let mut v = json!({"latitude": p.0, "longitude": p.1, "current": {"time": 1798294500, "interval": 900,
-                    "temperature_2m": i as f64, "wind_speed_10m": 20.0,
-                    "wind_direction_10m": if i % 2 == 0 { 350 } else { 10 }, "wind_gusts_10m": 30.0}});
-                edit(i, &mut v);
-                v
-            })
-            .collect()
-    }
-
-    #[test]
-    fn wind_grid_is_one_request_and_interpolates() {
-        let v = Viewport::new(47.6588, -117.4260, 7.0, 360.0, 480.0);
-        let pts = grid_points(&v);
-        assert_eq!(pts.len(), 25);
-        let url = wind_url(&pts);
-        assert_eq!(url.matches(',').count(), 24 * 2 + 3);
-        assert!(pts[0].0 > pts[24].0 && pts[0].1 < pts[24].1, "north-west first");
-
-        let grid = parse_wind(&grid_json(&pts, |_, _| ()), &pts).unwrap();
-        let mid = grid.at(pts[12].0, pts[12].1).unwrap();
-        // Grid positions are rounded, so the middle is off by up to 0.01°
-        assert!((mid.temp_c - 12.0).abs() < 0.1 && (mid.from_deg - 350.0).abs() < 1.0);
-        // Halfway between 350° and 10° is north, not south
-        let half = grid.at(pts[12].0, (pts[12].1 + pts[13].1) / 2.0).unwrap();
-        assert!((half.temp_c - 12.5).abs() < 0.1);
-        assert!(half.from_deg < 1.0 || half.from_deg > 359.0, "{}", half.from_deg);
-        assert!(grid.at(30.0, -80.0).is_none());
-        // Just outside the western edge reads the edge
-        assert!(grid.at(pts[10].0, pts[10].1 - 0.05).is_some());
-    }
-
-    #[test]
-    fn wind_grid_handles_gaps_and_errors() {
-        let pts = grid_points(&Viewport::new(47.0, -117.0, 6.0, 360.0, 480.0));
-        let gap = grid_json(&pts, |i, v| {
-            if i == 12 {
-                v["current"]["temperature_2m"] = Value::Null;
-            }
-        });
-        let grid = parse_wind(&gap, &pts).unwrap();
-        assert!(grid.points[12].is_none() && grid.points[11].is_some());
-        assert!(grid.at(pts[12].0, pts[12].1).is_none());
-        let err = json!({"error": true, "reason": "Minutely API request limit exceeded."});
-        assert!(parse_wind(&err, &pts).unwrap_err().contains("limit"));
-        assert!(parse_wind(&json!([]), &pts).is_err());
-    }
-
     /// Every map endpoint, through the same code the app runs: `sh cargo.sh test -- --ignored --nocapture live`
     #[test]
     #[ignore = "needs the network"]
     fn live_endpoints_answer() {
+        use crate::grid::*;
         use crate::imagery::*;
         let cache = Cache::open(std::path::Path::new(":memory:")).unwrap();
         let c = Some(&cache);
@@ -802,9 +594,19 @@ mod tests {
         }
         let smoke = fetch_smoke(c).unwrap();
         println!("smoke day {}: {} plumes", smoke.day, smoke.plumes.len());
-        let wind = fetch_wind(c, &grid_points(&v)).unwrap();
-        println!("wind here: {:?}", wind.at(47.6588, -117.4260).unwrap());
-        assert!(now_unix() - wind.valid < 3600);
+        let points = grid_points(&v);
+        let (model, dust) = (
+            fetch_model(c, &points).unwrap(),
+            fetch_particles(c, &points).unwrap(),
+        );
+        for ahead in [-2 * 3600, 0, 24 * 3600] {
+            let ts = now_unix() + ahead;
+            println!(
+                "model at {ahead:+} s: {:?}, {:.1} µg/m³",
+                model.at_time(ts).unwrap().at(47.6588, -117.4260).unwrap(),
+                dust.at_time(ts).unwrap().at(47.6588, -117.4260).unwrap()
+            );
+        }
         let alerts = fetch_alerts(c, v.bounds().padded(), 7.0).unwrap();
         assert_eq!(alerts.error, None);
         println!(

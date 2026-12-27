@@ -1,41 +1,91 @@
-//! Cairo drawing for the map: base tiles, the vector overlay (borders, plumes, wind, hazards, names), and legends.
+//! Cairo drawing for the map: base tiles, the color layers, borders, hazards, names, and legends.
 use gtk::cairo::{self, Context, Format, ImageSurface, LineCap, LineJoin};
-use std::f64::consts::{PI, TAU};
+use gtk::{gdk, glib};
+use std::f64::consts::TAU;
 use weather_core::basemap::{self, Feature, UNIT};
-use weather_core::imagery::{RADAR_MIN_DBZ, cloud_rgba, n0q_rgb};
+use weather_core::grid::{Blend, GRID, Grid, Reading};
+use weather_core::imagery::{RADAR_MIN_DBZ, cloud_rgba};
 use weather_core::map::{Bounds, Shape, Viewport};
-use weather_core::model::{Units, deg_to_cardinal};
-use weather_core::overlays::{AlertKind, MapAlerts, Smoke, SmokeDensity, WindGrid};
+use weather_core::model::{PrecipKind, Units};
+use weather_core::overlays::{AlertKind, MapAlert, Smoke, SmokeDensity};
 
 pub type Rgb = (f64, f64, f64);
 
+/// The color that fills the map. There is one at a time, so any set of marks stays readable on top.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Layer {
-    Radar,
-    Satellite,
+pub enum Fill {
+    None,
+    Precip,
+    Clouds,
     Smoke,
-    Wind,
+    Temp,
+    Speed,
 }
 
-impl Layer {
-    pub const ALL: [Self; 4] = [Self::Radar, Self::Satellite, Self::Smoke, Self::Wind];
+impl Fill {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Precip,
+        Self::Clouds,
+        Self::Smoke,
+        Self::Temp,
+        Self::Speed,
+    ];
 
+    /// Short names for the screenshot runs.
+    #[cfg(feature = "look")]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Radar => "Radar",
-            Self::Satellite => "Satellite",
+            Self::None => "None",
+            Self::Precip => "Precip",
+            Self::Clouds => "Clouds",
             Self::Smoke => "Smoke",
-            Self::Wind => "Wind",
+            Self::Temp => "Temp",
+            Self::Speed => "Speed",
         }
     }
 
-    pub fn credit(self) -> &'static str {
+    /// For screen readers and tooltips, where there is room.
+    pub fn title(self) -> &'static str {
         match self {
-            Self::Radar => "Radar: NWS NEXRAD via Iowa Environmental Mesonet",
-            Self::Satellite => "Satellite: NOAA GOES via Iowa Environmental Mesonet",
-            Self::Smoke => "Smoke: NOAA Hazard Mapping System",
-            Self::Wind => "Wind and temperature: Open-Meteo.com (CC BY 4.0)",
+            Self::None => "None",
+            Self::Precip => "Precipitation",
+            Self::Clouds => "Clouds",
+            Self::Smoke => "Smoke",
+            Self::Temp => "Temperature",
+            Self::Speed => "Wind speed",
         }
+    }
+
+    pub fn credit(self) -> Option<&'static str> {
+        match self {
+            Self::Precip => Some("Radar: NWS NEXRAD via Iowa Environmental Mesonet"),
+            Self::Clouds => Some("Satellite: NOAA GOES via Iowa Environmental Mesonet"),
+            Self::Smoke => Some("Smoke: NOAA Hazard Mapping System and CAMS"),
+            Self::None | Self::Temp | Self::Speed => None,
+        }
+    }
+}
+
+/// An image on its way to a texture, premultiplied BGRA.
+pub struct Pixels {
+    pub data: Vec<u8>,
+    pub w: i32,
+    pub h: i32,
+    pub stride: usize,
+    /// One reading per pixel, for tap readouts.
+    pub values: Option<Vec<u8>>,
+}
+
+impl Pixels {
+    pub fn texture(&self) -> gdk::MemoryTexture {
+        gdk::MemoryTexture::new(
+            self.w,
+            self.h,
+            gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            &glib::Bytes::from(&self.data),
+            self.stride,
+        )
     }
 }
 
@@ -87,6 +137,12 @@ const LIGHT: Palette = Palette {
 
 fn palette(dark: bool) -> &'static Palette {
     if dark { &DARK } else { &LIGHT }
+}
+
+/// Text colour and the outline that keeps it readable on any layer.
+pub fn ink(dark: bool) -> (Rgb, Rgb) {
+    let p = palette(dark);
+    (p.ink, p.halo)
 }
 
 pub fn water(dark: bool) -> Rgb {
@@ -244,12 +300,16 @@ pub fn temp_color(c: f64) -> Rgb {
         (30.0, 0xe27a35),
         (42.0, 0xc0302f),
     ];
-    let i = STOPS
+    ramp(&STOPS, c)
+}
+
+fn ramp(stops: &[(f64, u32)], v: f64) -> Rgb {
+    let i = stops
         .windows(2)
-        .position(|w| c < w[1].0)
-        .unwrap_or(STOPS.len() - 2);
-    let ((t0, a), (t1, b)) = (STOPS[i], STOPS[i + 1]);
-    let f = ((c - t0) / (t1 - t0)).clamp(0.0, 1.0);
+        .position(|w| v < w[1].0)
+        .unwrap_or(stops.len() - 2);
+    let ((t0, a), (t1, b)) = (stops[i], stops[i + 1]);
+    let f = ((v - t0) / (t1 - t0)).clamp(0.0, 1.0);
     let (a, b) = (hex(a), hex(b));
     (
         a.0 + (b.0 - a.0) * f,
@@ -258,20 +318,161 @@ pub fn temp_color(c: f64) -> Rgb {
     )
 }
 
-/// Everything the vector overlay shows at one moment.
+/// Wind speed in km/h. One hue family per 25 km/h or so, brighter when stronger, and clear when calm.
+fn speed_color(kmh: f64) -> (Rgb, f64) {
+    const STOPS: [(f64, u32); 5] = [
+        (0.0, 0x342c6e),
+        (13.0, 0x48368c),
+        (29.0, 0x96388c),
+        (48.0, 0xe25c5c),
+        (72.0, 0xfac45c),
+    ];
+    (ramp(&STOPS, kmh), (kmh / 24.0).clamp(0.0, 1.0) * 0.62)
+}
+
+/// The kinds of precipitation the map tells apart. Freezing rain and mix share one: both mean ice.
+pub const KINDS: [PrecipKind; 4] = [
+    PrecipKind::Rain,
+    PrecipKind::Snow,
+    PrecipKind::Mixed,
+    PrecipKind::None,
+];
+
+pub fn map_kind(k: PrecipKind) -> PrecipKind {
+    if k == PrecipKind::Freezing {
+        PrecipKind::Mixed
+    } else {
+        k
+    }
+}
+
+/// Precipitation by kind and strength: green to red rain, blue snow, pink ice, and grey while the kind is
+/// not known. Snow and ice run towards white on the dark map and towards dark on the light one.
+pub fn precip_color(kind: PrecipKind, dbz: f64, dark: bool) -> Rgb {
+    let c: [u32; 5] = match (map_kind(kind), dark) {
+        (PrecipKind::Rain, true) => [0x1f6b45, 0x2fae5e, 0xe3d23f, 0xee7d2b, 0xd92a3a],
+        (PrecipKind::Rain, false) => [0x8fd0a4, 0x2f9e54, 0xd8b400, 0xe06a10, 0xb8142a],
+        (PrecipKind::Snow, true) => [0x2f5c94, 0x4a90e0, 0x8cc8ff, 0xd4ecff, 0xffffff],
+        (PrecipKind::Snow, false) => [0xa9cdf0, 0x5b9be0, 0x2a62c0, 0x2b3a9c, 0x3a1f7a],
+        (PrecipKind::None, true) => [0x4a4f55, 0x7d848c, 0xb0b6bd, 0xdadee2, 0xffffff],
+        (PrecipKind::None, false) => [0xc2c8ce, 0x98a0a8, 0x6c757e, 0x474f58, 0x22282e],
+        (_, true) => [0x7d3a68, 0xd0559c, 0xff8fcf, 0xffc2e6, 0xffffff],
+        (_, false) => [0xf0b5d8, 0xdd6bb0, 0xb82a85, 0x8a1463, 0x5a0a45],
+    };
+    ramp(
+        &[
+            (5.0, c[0]),
+            (20.0, c[1]),
+            (35.0, c[2]),
+            (50.0, c[3]),
+            (65.0, c[4]),
+        ],
+        dbz,
+    )
+}
+
+const PRECIP_ALPHA: f64 = 0.86;
+
+/// The echo a rate in mm/h gives, so radar and forecast share one scale (Marshall and Palmer).
+pub fn rate_to_dbz(mm: f64) -> f64 {
+    23.0 + 16.0 * mm.max(0.001).log10()
+}
+
+/// Radar readings in the colours of one kind.
+pub fn radar_pixels(values: &[u8], w: i32, h: i32, kind: PrecipKind, dark: bool) -> Pixels {
+    let table: Vec<[u8; 4]> = (0..=255u8)
+        .map(|i| match i {
+            0 => [0; 4],
+            _ => bgra(
+                precip_color(kind, weather_core::imagery::dbz(i), dark),
+                PRECIP_ALPHA,
+            ),
+        })
+        .collect();
+    Pixels {
+        data: values.iter().flat_map(|i| table[usize::from(*i)]).collect(),
+        w,
+        h,
+        stride: w as usize * 4,
+        values: None,
+    }
+}
+
+fn bgra(c: Rgb, a: f64) -> [u8; 4] {
+    [c.2 * a, c.1 * a, c.0 * a, a].map(|v| (v * 255.0).round() as u8)
+}
+
+/// Where each kind falls in `view`, as an opaque mask per kind present.
+pub fn kind_masks(grid: Option<&Grid<Reading>>, view: &Viewport) -> Vec<(PrecipKind, Option<Pixels>)> {
+    const N: usize = 72;
+    let kinds: Vec<PrecipKind> = (0..N * N)
+        .map(|i| {
+            let at = |i: usize, len: f64| ((i as f64 + 0.5) / N as f64 - 0.5) * len / view.world();
+            grid.and_then(|g| g.near_world(view.cx + at(i % N, view.w), view.cy + at(i / N, view.h)))
+                .map_or(PrecipKind::None, |r| map_kind(r.kind()))
+        })
+        .collect();
+    KINDS
+        .into_iter()
+        .filter(|k| kinds.contains(k))
+        .map(|k| {
+            let mixed = kinds.iter().any(|o| *o != k);
+            let mask = mixed.then(|| Pixels {
+                data: kinds
+                    .iter()
+                    .flat_map(|o| [if *o == k { 255 } else { 0 }; 4])
+                    .collect(),
+                w: N as i32,
+                h: N as i32,
+                stride: N * 4,
+                values: None,
+            });
+            (k, mask)
+        })
+        .collect()
+}
+
+/// Fine particles in µg/m³ where the smoke scale turns light, medium, and heavy. 35 and 55 are where the
+/// US air quality index turns unhealthy for sensitive groups and for everyone.
+pub const PARTICLES: [f64; 3] = [9.0, 35.0, 55.0];
+
+fn particle_color(v: f64, dark: bool) -> (Rgb, f64) {
+    let [l, m, h] = SmokeDensity::ALL.map(|d| smoke_color(d, dark));
+    let mix = |a: Rgb, b: Rgb, f: f64| {
+        (
+            a.0 + (b.0 - a.0) * f,
+            a.1 + (b.1 - a.1) * f,
+            a.2 + (b.2 - a.2) * f,
+        )
+    };
+    let [a, b, c] = PARTICLES;
+    let color = if v < b {
+        mix(l, m, ((v - a) / (b - a)).clamp(0.0, 1.0))
+    } else {
+        mix(m, h, ((v - b) / (c - b)).clamp(0.0, 1.0))
+    };
+    (color, ((v - a / 2.0) / (a / 2.0)).clamp(0.0, 1.0) * 0.5)
+}
+
+/// Everything drawn around the streaks at one moment.
 pub struct Scene<'a> {
     pub view: Viewport,
     pub dark: bool,
-    pub units: Units,
-    pub layer: Layer,
-    pub now: i64,
-    pub alerts: Option<&'a MapAlerts>,
+    pub fill: Fill,
+    /// Alerts to outline, already chosen for the time on show.
+    pub alerts: Vec<&'a MapAlert>,
+    /// Plumes seen from satellite.
     pub smoke: Option<&'a Smoke>,
-    pub wind: Option<&'a WindGrid>,
+    /// Forecast fine particles.
+    pub particles: Option<&'a Grid<f64>>,
+    pub model: Option<&'a Grid<Reading>>,
     /// Edge of the radar mosaic, drawn so empty sky beyond it is not read as dry.
     pub coverage: Option<Bounds>,
     pub place: (&'a str, f64, f64),
-    pub pin: Option<(f64, f64)>,
+    /// Readings under the place's name.
+    pub lines: Vec<String>,
+    /// The tapped point and its readings.
+    pub pin: Option<(f64, f64, Vec<String>)>,
     /// How far `view` reaches past the visible map on each side.
     pub margin: f64,
     /// Not moving, so text can avoid the map's edges and what floats over it.
@@ -284,6 +485,7 @@ struct Text<'a> {
     cr: &'a Context,
     layout: pango::Layout,
     taken: Vec<(f64, f64, f64, f64)>,
+    drawn: Vec<(f64, f64, f64, f64)>,
 }
 
 impl Text<'_> {
@@ -315,6 +517,7 @@ impl Text<'_> {
     /// Draws the measured text with an outline, so it reads over any layer.
     fn draw(&mut self, x: f64, y: f64, w: f64, h: f64, ink: Rgb, halo: Rgb) -> Result<(), cairo::Error> {
         self.taken.push((x - 3.0, y - 1.0, x + w + 3.0, y + h + 1.0));
+        self.drawn.push((x, y, x + w, y + h));
         self.cr.move_to(x, y);
         pangocairo::functions::layout_path(self.cr, &self.layout);
         rgba(self.cr, halo, 0.85);
@@ -326,22 +529,30 @@ impl Text<'_> {
     }
 }
 
-pub fn overlay(cr: &Context, s: &Scene) -> Result<(), cairo::Error> {
+/// What lies under the streaks: the color layer, borders, and hazard areas.
+pub fn under(cr: &Context, s: &Scene) -> Result<(), cairo::Error> {
     let v = &s.view;
     let p = palette(s.dark);
     let shown = v.bounds();
     cr.set_line_join(LineJoin::Round);
-    let mut text = Text {
-        cr,
-        layout: pangocairo::functions::create_layout(cr),
-        taken: Vec::new(),
-    };
 
-    if let (Layer::Smoke, Some(smoke)) = (s.layer, s.smoke) {
+    if let Some(smoke) = s.smoke {
         plumes(cr, v, &shown, smoke, s.dark)?;
     }
-    if let (Layer::Wind, Some(grid)) = (s.layer, s.wind) {
-        temperature_field(cr, v, grid)?;
+    if let Some(grid) = s.particles {
+        field(cr, v, grid, &|v| Some(particle_color(*v, s.dark)))?;
+    }
+    if let Some(grid) = s.model {
+        match s.fill {
+            Fill::Precip => field(cr, v, grid, &|r| {
+                let dbz = rate_to_dbz(r.precip_mm?);
+                let alpha = ((dbz - 5.0) / 6.0).clamp(0.0, 1.0) * PRECIP_ALPHA;
+                Some((precip_color(r.kind(), dbz, s.dark), alpha))
+            })?,
+            Fill::Temp => field(cr, v, grid, &|r| Some((temp_color(r.temp_c), 0.42)))?,
+            Fill::Speed => field(cr, v, grid, &|r| Some(speed_color(r.wind_kmh)))?,
+            _ => {}
+        }
     }
 
     // Borders go above the imagery
@@ -373,13 +584,25 @@ pub fn overlay(cr: &Context, s: &Scene) -> Result<(), cairo::Error> {
     if let Some(b) = s.coverage.filter(|b| !b.contains_bounds(&shown)) {
         coverage_edge(cr, v, &b, p)?;
     }
-    if let Some(a) = s.alerts {
-        hazards(cr, v, &shown, a, s.now, s.dark)?;
-    }
+    hazards(cr, v, &shown, &s.alerts, s.dark)
+}
 
+type Area = (f64, f64, f64, f64);
+
+/// What lies over the streaks: names, the place's readings, and the pin. Returns where the text went, and
+/// where the pin's readings are.
+pub fn over(cr: &Context, s: &Scene) -> Result<(Vec<Area>, Option<Area>), cairo::Error> {
+    let v = &s.view;
+    let p = palette(s.dark);
+    let mut text = Text {
+        cr,
+        layout: pangocairo::functions::create_layout(cr),
+        taken: Vec::new(),
+        drawn: Vec::new(),
+    };
     let (px, py) = v.to_screen(s.place.1, s.place.2);
-    if let Some((lat, lon)) = s.pin {
-        let (x, y) = v.to_screen(lat, lon);
+    if let Some((lat, lon, _)) = &s.pin {
+        let (x, y) = v.to_screen(*lat, *lon);
         text.taken.push((x - 12.0, y - 12.0, x + 12.0, y + 12.0));
     }
     text.taken.push((px - 8.0, py - 8.0, px + 8.0, py + 8.0));
@@ -390,20 +613,16 @@ pub fn overlay(cr: &Context, s: &Scene) -> Result<(), cairo::Error> {
     // The chosen place first, then readings, then other towns where there is room
     let (w, h) = text.measure(s.place.0, 14.0, pango::Weight::Bold);
     text.draw(px + 11.0, py - h / 2.0, w, h, p.ink, p.halo)?;
-    if let (Layer::Wind, Some(r)) = (s.layer, s.wind.and_then(|g| g.at(s.place.1, s.place.2))) {
-        // The marker covers the middle grid point, so the place carries its own reading
-        let line = format!(
-            "{:.0}°  {} {:.0}",
-            s.units.temp(r.temp_c),
-            deg_to_cardinal(r.from_deg.round() as u16 % 360),
-            s.units.wind(r.wind_kmh)
-        );
-        let (rw, rh) = text.measure(&line, 14.0, pango::Weight::Bold);
-        text.draw(px + 11.0, py + h / 2.0, rw, rh, p.ink, p.halo)?;
+    let mut y = py + h / 2.0;
+    for line in &s.lines {
+        let (lw, lh) = text.measure(line, 14.0, pango::Weight::Bold);
+        text.draw(px + 11.0, y, lw, lh, p.ink, p.halo)?;
+        y += lh;
     }
-    if let (Layer::Wind, Some(grid)) = (s.layer, s.wind) {
-        wind_marks(&mut text, v, grid, s.units, p)?;
-    }
+    let pin_label = match &s.pin {
+        Some((lat, lon, lines)) => Some(pin_reading(&mut text, s, v.to_screen(*lat, *lon), lines, p)?),
+        None => None,
+    };
     towns(&mut text, v, s.place.0, p)?;
 
     // Place marker: a ringed dot that holds up on any colour
@@ -412,8 +631,8 @@ pub fn overlay(cr: &Context, s: &Scene) -> Result<(), cairo::Error> {
         rgb(cr, c);
         cr.fill()?;
     }
-    if let Some((lat, lon)) = s.pin {
-        let (x, y) = v.to_screen(lat, lon);
+    if let Some((lat, lon, _)) = &s.pin {
+        let (x, y) = v.to_screen(*lat, *lon);
         for (width, c) in [(4.5, p.halo), (2.0, p.ink)] {
             rgb(cr, c);
             cr.set_line_width(width);
@@ -426,7 +645,85 @@ pub fn overlay(cr: &Context, s: &Scene) -> Result<(), cairo::Error> {
             cr.stroke()?;
         }
     }
-    Ok(())
+    Ok((text.drawn, pin_label))
+}
+
+/// The pin's readings on a small plate beside it, on whichever side has the most room.
+fn pin_reading(
+    t: &mut Text,
+    s: &Scene,
+    (x, y): (f64, f64),
+    lines: &[String],
+    p: &Palette,
+) -> Result<Area, cairo::Error> {
+    const GAP: f64 = 16.0;
+    let (mut w, mut h) = (0.0f64, 0.0);
+    for l in lines {
+        let (lw, lh) = t.measure(l, 14.0, pango::Weight::Bold);
+        w = w.max(lw);
+        h += lh;
+    }
+    let (w, h) = (w + 20.0, h + 12.0);
+    let (lo, right, bottom) = (
+        s.margin + 6.0,
+        s.view.w - s.margin - 6.0,
+        s.view.h - s.margin - 6.0,
+    );
+    // A pin off the map keeps its plate beside it, out of sight, rather than at the edge
+    let visible = x > lo && x < right && y > lo && y < bottom;
+    let fit = |v: f64, size: f64, end: f64| {
+        if visible {
+            v.clamp(lo, (end - size).max(lo))
+        } else {
+            v
+        }
+    };
+    let (mx, my) = (fit(x - w / 2.0, w, right), fit(y - h / 2.0, h, bottom));
+    let hidden = |&(l, top): &(f64, f64)| {
+        let outside = l < lo || top < lo || l + w > right || top + h > bottom;
+        let over: f64 = t
+            .taken
+            .iter()
+            .map(|b| {
+                let dx = (l + w).min(b.2) - l.max(b.0);
+                let dy = (top + h).min(b.3) - top.max(b.1);
+                dx.max(0.0) * dy.max(0.0)
+            })
+            .sum();
+        over + if outside { 1e6 } else { 0.0 }
+    };
+    let (left, top) = [(x + GAP, my), (x - GAP - w, my), (mx, y + GAP), (mx, y - GAP - h)]
+        .into_iter()
+        .min_by(|a, b| hidden(a).total_cmp(&hidden(b)))
+        .unwrap_or((mx, my));
+
+    let cr = t.cr;
+    let r = 10.0;
+    cr.new_sub_path();
+    for (cx, cy, from) in [
+        (left + w - r, top + r, -TAU / 4.0),
+        (left + w - r, top + h - r, 0.0),
+        (left + r, top + h - r, TAU / 4.0),
+        (left + r, top + r, TAU / 2.0),
+    ] {
+        cr.arc(cx, cy, r, from, from + TAU / 4.0);
+    }
+    cr.close_path();
+    rgba(cr, p.halo, 0.92);
+    cr.fill_preserve()?;
+    rgba(cr, p.ink, 0.35);
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+    let mut line_y = top + 6.0;
+    for l in lines {
+        let (lw, lh) = t.measure(l, 14.0, pango::Weight::Bold);
+        t.draw(left + 10.0, line_y, lw, lh, p.ink, p.halo)?;
+        line_y += lh;
+    }
+    let area = (left, top, left + w, top + h);
+    t.taken.push(area);
+    t.drawn.push(area);
+    Ok(area)
 }
 
 fn trace(cr: &Context, v: &Viewport, shape: &Shape) {
@@ -459,35 +756,44 @@ fn plumes(cr: &Context, v: &Viewport, shown: &Bounds, smoke: &Smoke, dark: bool)
     cr.paint_with_alpha(0.5)
 }
 
-/// The 5×5 temperatures stretched smoothly between grid points.
-fn temperature_field(cr: &Context, v: &Viewport, grid: &WindGrid) -> Result<(), cairo::Error> {
-    const N: i32 = weather_core::overlays::GRID as i32;
-    let mut px = ImageSurface::create(Format::ARgb32, N, N)?;
+/// Grid values as a smooth colour field. The values are averaged, not the colours, so the scale stays true.
+fn field<T: Blend>(
+    cr: &Context,
+    v: &Viewport,
+    grid: &Grid<T>,
+    color: &dyn Fn(&T) -> Option<(Rgb, f64)>,
+) -> Result<(), cairo::Error> {
+    const N: usize = 80;
+    let (x0, y0, x1, y1) = grid.frame;
+    // Each point stands for the cell around it
+    let (cw, ch) = ((x1 - x0) / (GRID - 1) as f64, (y1 - y0) / (GRID - 1) as f64);
+    let (x0, y0) = (x0 - cw / 2.0, y0 - ch / 2.0);
+    let (w, h) = (cw * GRID as f64, ch * GRID as f64);
+    let mut px = ImageSurface::create(Format::ARgb32, N as i32, N as i32)?;
     let stride = px.stride() as usize;
     if let Ok(mut data) = px.data() {
-        for (i, p) in grid.points.iter().enumerate() {
-            let Some(p) = p else { continue };
-            let c = temp_color(p.temp_c);
-            let at = i / N as usize * stride + i % N as usize * 4;
-            for (k, v) in [c.2, c.1, c.0, 1.0].into_iter().enumerate() {
-                data[at + k] = (v * 255.0) as u8;
+        for i in 0..N * N {
+            let at = |i: usize| (i as f64 + 0.5) / N as f64;
+            let value = grid.at_world(x0 + at(i % N) * w, y0 + at(i / N) * h);
+            if let Some((c, a)) = value.and_then(|v| color(&v)) {
+                let at = i / N * stride + i % N * 4;
+                data[at..at + 4].copy_from_slice(&bgra(c, a));
             }
         }
     }
-    let (x0, y0, x1, y1) = grid.frame;
-    let (sx, sy) = v.to_screen_world(x0, y0);
-    let step = f64::from(N - 1);
-    let (cw, ch) = ((x1 - x0) * v.world() / step, (y1 - y0) * v.world() / step);
+    let (left, top) = v.to_screen_world(x0 + w / 2.0, y0 + h / 2.0);
+    let (w, h) = (w * v.world(), h * v.world());
+    let (left, top) = (left - w / 2.0, top - h / 2.0);
     cr.save()?;
-    cr.rectangle(sx - cw / 2.0, sy - ch / 2.0, cw * f64::from(N), ch * f64::from(N));
+    cr.rectangle(left, top, w, h);
     cr.clip();
-    cr.translate(sx - cw / 2.0, sy - ch / 2.0);
-    cr.scale(cw, ch);
+    cr.translate(left, top);
+    cr.scale(w / N as f64, h / N as f64);
     let pattern = cairo::SurfacePattern::create(&px);
     pattern.set_filter(cairo::Filter::Bilinear);
     pattern.set_extend(cairo::Extend::Pad);
     cr.set_source(&pattern)?;
-    cr.paint_with_alpha(0.34)?;
+    cr.paint()?;
     cr.restore()
 }
 
@@ -519,12 +825,11 @@ fn hazards(
     cr: &Context,
     v: &Viewport,
     shown: &Bounds,
-    a: &MapAlerts,
-    now: i64,
+    alerts: &[&MapAlert],
     dark: bool,
 ) -> Result<(), cairo::Error> {
     let halo = palette(dark).halo;
-    for a in a.alerts.iter().filter(|a| !a.alert.is_expired(now)) {
+    for a in alerts {
         let color = hazard_color(&a.alert.event, dark);
         let kind = a.kind();
         for shape in a.shapes.iter().filter(|s| s.bounds.intersects(shown)) {
@@ -544,69 +849,6 @@ fn hazards(
             cr.stroke()?;
             cr.set_dash(&[], 0.0);
         }
-    }
-    Ok(())
-}
-
-/// An arrow pointing where the wind blows, longer when stronger, over the temperature and speed.
-fn wind_marks(
-    t: &mut Text,
-    v: &Viewport,
-    grid: &WindGrid,
-    units: Units,
-    p: &Palette,
-) -> Result<(), cairo::Error> {
-    for w in grid.points.iter().flatten() {
-        let (x, y) = v.to_screen(w.lat, w.lon);
-        if x < -40.0 || y < -40.0 || x > v.w + 40.0 || y > v.h + 40.0 {
-            continue;
-        }
-        let cy = y - 12.0;
-        let mark = (x - 17.0, cy - 17.0, x + 17.0, cy + 17.0);
-        let speed = format!("{:.0}", units.wind(w.wind_kmh));
-        let temp = format!("{:.0}°", units.temp(w.temp_c));
-        let (tw, th) = t.measure(&temp, 14.0, pango::Weight::Bold);
-        let (sw, sh) = t.measure(&speed, 12.0, pango::Weight::Medium);
-        let left = x - (tw + 5.0 + sw) / 2.0;
-        let top = cy + 17.0;
-        let label = (left, top, left + tw + 5.0 + sw, top + th);
-        if !t.free(mark) || !t.free(label) {
-            continue;
-        }
-        t.taken.push(mark);
-        let cr = t.cr;
-        if w.wind_kmh < 3.0 {
-            // Calm: a ring, since direction means nothing
-            for (width, c) in [(5.0, p.halo), (2.0, p.ink)] {
-                cr.new_sub_path();
-                cr.arc(x, cy, 5.0, 0.0, TAU);
-                rgb(cr, c);
-                cr.set_line_width(width);
-                cr.stroke()?;
-            }
-        } else {
-            let half = 6.0 + (w.wind_kmh / 60.0).min(1.0) * 9.0;
-            cr.save()?;
-            cr.translate(x, cy);
-            // 0° points up the screen and the wind blows away from where it comes from
-            cr.rotate(w.from_deg.to_radians() + PI);
-            cr.set_line_cap(LineCap::Round);
-            for (width, c) in [(5.6, p.halo), (2.6, p.ink)] {
-                cr.move_to(0.0, half);
-                cr.line_to(0.0, -half);
-                cr.move_to(-5.0, -half + 6.0);
-                cr.line_to(0.0, -half);
-                cr.line_to(5.0, -half + 6.0);
-                rgb(cr, c);
-                cr.set_line_width(width);
-                cr.stroke()?;
-            }
-            cr.restore()?;
-        }
-        t.measure(&temp, 14.0, pango::Weight::Bold);
-        t.draw(left, top, tw, th, p.ink, p.halo)?;
-        t.measure(&speed, 12.0, pango::Weight::Medium);
-        t.draw(left + tw + 5.0, top + (th - sh) * 0.75, sw, sh, p.ink, p.halo)?;
     }
     Ok(())
 }
@@ -650,7 +892,14 @@ fn towns(t: &mut Text, v: &Viewport, place: &str, p: &Palette) -> Result<(), cai
 }
 
 /// Colour key under the map, with numbers where the scale is a measurement.
-pub fn legend(cr: &Context, w: f64, layer: Layer, units: Units, dark: bool) -> Result<(), cairo::Error> {
+pub fn legend(
+    cr: &Context,
+    w: f64,
+    fill: Fill,
+    forecast: bool,
+    units: Units,
+    dark: bool,
+) -> Result<(), cairo::Error> {
     let p = palette(dark);
     let layout = pangocairo::functions::create_layout(cr);
     let mut font = pango::FontDescription::from_string("Adwaita Sans, sans-serif");
@@ -678,25 +927,31 @@ pub fn legend(cr: &Context, w: f64, layer: Layer, units: Units, dark: bool) -> R
         }
         Ok(())
     };
-    match layer {
-        Layer::Radar => {
-            let (lo, hi) = (RADAR_MIN_DBZ, 70.0);
-            bar(lo, hi, &|v| {
-                let c = n0q_rgb(v);
-                (
-                    f64::from(c.0) / 255.0,
-                    f64::from(c.1) / 255.0,
-                    f64::from(c.2) / 255.0,
-                    1.0,
-                )
-            })?;
-            put("5 dBZ", 0.0, 0.0, 12.0);
-            for (v, name) in [(20.0, "20 light"), (35.0, "35"), (50.0, "50 heavy")] {
-                put(name, (v - lo) / (hi - lo) * w, 0.5, 12.0);
+    match fill {
+        Fill::None => {}
+        Fill::Precip => {
+            // One bar per kind, light to heavy
+            let gap = 14.0;
+            let bw = (w - gap * 2.0) / 3.0;
+            for (i, (kind, name)) in [
+                (PrecipKind::Rain, "Rain"),
+                (PrecipKind::Snow, "Snow"),
+                (PrecipKind::Mixed, "Ice or mix"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x0 = i as f64 * (bw + gap);
+                for x in 0..bw as i32 {
+                    let dbz = RADAR_MIN_DBZ + f64::from(x) / bw * (65.0 - RADAR_MIN_DBZ);
+                    rgb(cr, precip_color(kind, dbz, dark));
+                    cr.rectangle(x0 + f64::from(x), 0.0, 1.0, 9.0);
+                    cr.fill()?;
+                }
+                put(name, x0, 0.0, 12.0);
             }
-            put("70 hail", w, 1.0, 12.0);
         }
-        Layer::Satellite => {
+        Fill::Clouds => {
             let (lo, hi) = (-10.0, -75.0);
             bar(lo, hi, &|v| cloud_rgba(v, dark))?;
             put("Low cloud or clear", 0.0, 0.0, 12.0);
@@ -706,9 +961,9 @@ pub fn legend(cr: &Context, w: f64, layer: Layer, units: Units, dark: bool) -> R
             }
             put("High", w, 1.0, 12.0);
         }
-        Layer::Smoke => {
+        Fill::Smoke => {
             let mut x = 0.0;
-            for d in SmokeDensity::ALL {
+            for (d, from) in SmokeDensity::ALL.into_iter().zip(PARTICLES) {
                 let c = smoke_color(d, dark);
                 rgb(cr, p.land);
                 cr.rectangle(x, 6.0, 26.0, 14.0);
@@ -718,10 +973,15 @@ pub fn legend(cr: &Context, w: f64, layer: Layer, units: Units, dark: bool) -> R
                 rgb(cr, c);
                 cr.set_line_width(1.0);
                 cr.stroke()?;
-                x += 32.0 + put(d.label(), x + 32.0, 0.0, 5.0) + 18.0;
+                let label = if forecast {
+                    format!("{} {from:.0}+", d.label())
+                } else {
+                    d.label().to_string()
+                };
+                x += 32.0 + put(&label, x + 32.0, 0.0, 5.0) + 14.0;
             }
         }
-        Layer::Wind => {
+        Fill::Temp => {
             let (lo, hi) = (-20.0, 40.0);
             bar(lo, hi, &|v| {
                 let c = temp_color(v);
@@ -731,6 +991,23 @@ pub fn legend(cr: &Context, w: f64, layer: Layer, units: Units, dark: bool) -> R
                 let label = format!("{:.0}{}", units.temp(c), units.temp_unit());
                 let at = (c - lo) / (hi - lo);
                 put(&label, at * w, at, 12.0);
+            }
+        }
+        Fill::Speed => {
+            let hi = 72.0;
+            bar(0.0, hi, &|v| {
+                let (c, a) = speed_color(v);
+                (c.0, c.1, c.2, (a / 0.62).min(1.0))
+            })?;
+            for i in 0..4 {
+                let f = f64::from(i) / 3.0;
+                let n = units.wind(hi * f);
+                let label = if i == 3 {
+                    format!("{n:.0} {}", units.wind_unit())
+                } else {
+                    format!("{n:.0}")
+                };
+                put(&label, f * w, f, 12.0);
             }
         }
     }
@@ -779,6 +1056,31 @@ mod tests {
         let (gx, gy) = g.to_screen(47.0, -118.0);
         assert!((gx - x - 64.0).abs() < 1e-6 && (gy - y - 64.0).abs() < 1e-6);
         assert_eq!(project(47.6588, -117.4260), (v.cx, v.cy));
+    }
+
+    #[test]
+    fn radar_and_forecast_share_a_scale_and_kinds_look_different() {
+        // Light, moderate, and heavy rain by the usual rates
+        assert!((18.0..26.0).contains(&rate_to_dbz(1.0)));
+        assert!((34.0..42.0).contains(&rate_to_dbz(8.0)));
+        assert!((44.0..52.0).contains(&rate_to_dbz(30.0)));
+        for dark in [true, false] {
+            for dbz in [10.0, 30.0, 45.0] {
+                let c = [PrecipKind::Rain, PrecipKind::Snow, PrecipKind::Mixed]
+                    .map(|k| precip_color(k, dbz, dark));
+                for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+                    let (a, b) = (c[a], c[b]);
+                    let far = (a.0 - b.0).abs() + (a.1 - b.1).abs() + (a.2 - b.2).abs();
+                    assert!(far > 0.35, "{dbz} dBZ, dark {dark}: {far:.2}");
+                }
+            }
+        }
+        let px = radar_pixels(&[0, 124], 2, 1, PrecipKind::Snow, true);
+        assert_eq!((&px.data[..4], px.data[7]), (&[0u8; 4][..], 219));
+        // No model yet: one unmasked kind, drawn grey
+        let v = Viewport::new(47.0, -117.0, 7.0, 360.0, 480.0);
+        let m = kind_masks(None, &v);
+        assert!(m.len() == 1 && m[0].0 == PrecipKind::None && m[0].1.is_none());
     }
 
     #[test]

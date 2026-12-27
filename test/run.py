@@ -4,7 +4,7 @@ import os, pathlib, subprocess, sys, time
 LOOK = pathlib.Path("/look")
 bad = []
 
-def shot(name, scene="snow", dark=True, span="12h", lane="precip", sheet="", scrub=None, width=None, height=None, layer="", tap=""):
+def shot(name, scene="snow", dark=True, span="12h", lane="precip", sheet="", scrub=None, width=None, height=None, layer="", tap="", step=None, gusts=False, menu=False, details=False):
     env = dict(
         os.environ,
         WEATHER_FONTS="/fonts",
@@ -19,6 +19,14 @@ def shot(name, scene="snow", dark=True, span="12h", lane="precip", sheet="", scr
         env["WEATHER_LOOK_LAYER"] = layer
     if tap:
         env["WEATHER_LOOK_TAP"] = tap
+    if step is not None:
+        env["WEATHER_LOOK_STEP"] = str(step)
+    if menu:
+        env["WEATHER_LOOK_MENU"] = "1"
+    if details:
+        env["WEATHER_LOOK_OPEN"] = "1"
+    if gusts:
+        env["WEATHER_LOOK_GUSTS"] = "1"
     if scrub is not None:
         env["WEATHER_LOOK_SCRUB"] = str(scrub)
     if width:
@@ -40,8 +48,8 @@ def shot(name, scene="snow", dark=True, span="12h", lane="precip", sheet="", scr
 
 if "wide" in sys.argv:
     # A desktop-sized window, run by its own compositor
-    shot("spokane-map-wide", sheet="map", layer="radar", width=1200, height=760, tap="46.95,-117.9")
-    shot("spokane-map-wide-light", sheet="map", layer="wind", dark=False, width=1200, height=760)
+    shot("spokane-map-wide", sheet="map", layer="precip", width=1200, height=760, tap="46.95,-117.9")
+    shot("spokane-map-wide-light", sheet="map", layer="speed", gusts=True, dark=False, width=1200, height=760)
     print("FAILED: " + ", ".join(bad) if bad else "PASSED")
     sys.exit()
 
@@ -58,17 +66,25 @@ shot("spokane-places-sheet", scene="snow", dark=True, sheet="places")
 shot("spokane-places-light", scene="snow", dark=False, sheet="places")
 shot("spokane-alert-sheet", scene="snow", dark=True, sheet="alert")
 
-# The map: every layer, both themes, a tapped point, and a tapped warning
-shot("spokane-map-radar", sheet="map", layer="radar")
-shot("spokane-map-radar-light", sheet="map", layer="radar", dark=False)
-shot("spokane-map-satellite", sheet="map", layer="satellite")
-shot("spokane-map-satellite-light", sheet="map", layer="satellite", dark=False)
-shot("spokane-map-smoke", sheet="map", layer="smoke")
-shot("spokane-map-smoke-light", sheet="map", layer="smoke", dark=False)
-shot("spokane-map-wind", sheet="map", layer="wind")
-shot("spokane-map-wind-light", sheet="map", layer="wind", dark=False)
-shot("spokane-map-point", sheet="map", layer="radar", tap="46.95,-117.9")
-shot("spokane-map-alert", sheet="map", layer="radar", tap="46.9,-118.8")
+# The map: every color in both themes, past and future, a tapped point, and a tapped warning.
+# Steps are 10 minutes up to 12 (now), then hours.
+shot("spokane-map", sheet="map")
+for dark, end in [(True, ""), (False, "-light")]:
+    shot("spokane-map-precip" + end, sheet="map", layer="precip", dark=dark)
+    shot("spokane-map-precip-later" + end, sheet="map", layer="precip", step=19, dark=dark)
+    shot("spokane-map-clouds" + end, sheet="map", layer="clouds", dark=dark)
+    shot("spokane-map-smoke" + end, sheet="map", layer="smoke", dark=dark)
+    shot("spokane-map-smoke-later" + end, sheet="map", layer="smoke", step=16, dark=dark)
+    shot("spokane-map-temp" + end, sheet="map", layer="temp", dark=dark)
+    shot("spokane-map-speed" + end, sheet="map", layer="speed", step=21, gusts=True, dark=dark)
+shot("spokane-map-clouds-later", sheet="map", layer="clouds", step=20)
+shot("spokane-map-point", sheet="map", layer="precip", step=6, tap="46.95,-117.9")
+shot("spokane-map-point-edge", sheet="map", layer="precip", tap="47.0,-115.6", dark=False)
+shot("spokane-map-point-near", sheet="map", layer="temp", tap="47.55,-117.3")
+shot("spokane-map-alert", sheet="map", layer="precip", tap="46.9,-118.8")
+shot("spokane-map-alert-details", sheet="map", layer="precip", tap="46.9,-118.8", details=True)
+shot("spokane-map-menu", sheet="map", layer="smoke", menu=True)
+shot("spokane-map-menu-light", sheet="map", menu=True, dark=False)
 
 
 def map_is_freed():

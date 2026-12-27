@@ -179,6 +179,12 @@ button.radar-btn {
 .black button.radar-btn { background: #1c1c20; }
 .paper button.radar-btn { background: #d4dee7; }
 
+/* Keep a keyboard focus indicator without outlining the strip during touch scrubbing. */
+.weather-strip:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
 /* Sheets */
 .sheet-content {
   padding: 8px 14px 20px 14px;
@@ -192,42 +198,52 @@ button.radar-btn {
 .paper .alert-card { background: #ffffff; }
 
 /* Map */
-.map-layers {
-  margin: 8px 14px 0 14px;
-  border-radius: 14px;
-  padding: 2px;
-}
-.map-layers toggle {
+.map-menu { padding: 4px; }
+.map-heading { font-size: 13px; font-weight: 700; margin-top: 2px; }
+.map-menu button {
   min-height: 44px;
   padding: 0 4px;
   border-radius: 12px;
   font-size: 13.5px;
   font-weight: 600;
 }
-.black .map-layers { background: #141417; }
-.paper .map-layers { background: #d4dee7; }
-button.map-alerts {
+.black .map-popover contents { background: #141417; color: #f2f1ec; box-shadow: 0 0 0 1px #3a3a42, 0 3px 12px rgba(0,0,0,.6); }
+.paper .map-popover contents { background: #ebf0f4; color: #101c27; box-shadow: 0 0 0 1px #b4c3cf, 0 3px 12px rgba(16,28,39,.25); }
+.map-popover contents { border-radius: 18px; padding: 8px; }
+.black .map-menu button { background: transparent; color: #b4b6b6; box-shadow: inset 0 0 0 1px #3a3a42; }
+.black .map-menu button:checked { background: #48484b; color: #f2f1ec; box-shadow: none; }
+.paper .map-menu button { background: transparent; color: #44525e; box-shadow: inset 0 0 0 1px #a9b8c4; }
+.paper .map-menu button:checked { background: #22384a; color: #ffffff; box-shadow: none; }
+button.touch-icon.map-close {
+  min-width: 44px;
   min-height: 44px;
-  padding: 0 14px;
+  padding: 0;
+  margin: 2px 0;
   border-radius: 99px;
-  font-size: 13.5px;
-  font-weight: 600;
+  background: transparent;
+  box-shadow: none;
 }
-.map-side button, .map-controls button {
+/* The menu button wraps its real button, which takes the look. The menu itself is inside it too, so these name direct children only */
+.map-side menubutton { min-width: 0; min-height: 0; }
+.map-side > button, .map-side > menubutton > button, .map-side > box > button, .map-controls button {
   min-width: 48px;
   min-height: 48px;
   padding: 0;
   border-radius: 14px;
 }
 .map-controls scale {
-  min-height: 44px;
-  padding: 2px 10px;
+  min-height: 32px;
+  padding: 0 4px;
 }
+.map-about { margin: 8px 14px 6px 14px; min-height: 28px; font-size: 13px; }
 /* Solid, because radar and cloud colours pass underneath */
-.black .map-side button, .black .map-card { background: #1c1c20; color: #f2f1ec; }
-.paper .map-side button, .paper .map-card { background: #ffffff; color: #101c27; }
-.paper .map-side button, .paper .map-card { box-shadow: 0 0 0 1px #b4c3cf; }
-.black .map-side button, .black .map-card { box-shadow: 0 0 0 1px #3a3a42; }
+.black .map-side > button, .black .map-side > menubutton > button, .black .map-side > box > button, .black .map-card { background: #1c1c20; color: #f2f1ec; }
+.paper .map-side > button, .paper .map-side > menubutton > button, .paper .map-side > box > button, .paper .map-card { background: #ffffff; color: #101c27; }
+.paper .map-side > button, .paper .map-side > menubutton > button, .paper .map-side > box > button, .paper .map-card { box-shadow: 0 0 0 1px #b4c3cf; }
+.black .map-side > button, .black .map-side > menubutton > button, .black .map-side > box > button, .black .map-card { box-shadow: 0 0 0 1px #3a3a42; }
+/* A shadow alone vanishes on the dark map, so the dark buttons are also a step lighter */
+.black .map-side > button, .black .map-side > menubutton > button, .black .map-side > box > button { background: #29292f; box-shadow: 0 0 0 1px #50505a, 0 2px 8px 1px rgba(0,0,0,.7); }
+.paper .map-side > button, .paper .map-side > menubutton > button, .paper .map-side > box > button { box-shadow: 0 0 0 1px #b4c3cf, 0 2px 8px rgba(16,28,39,.28); }
 .map-card {
   padding: 5px 12px;
   border-radius: 14px;
@@ -248,14 +264,13 @@ button.map-retry {
   text-decoration: underline;
 }
 .map-controls {
-  min-height: 48px;
-  padding: 7px 14px;
+  padding: 6px 14px 0 14px;
 }
 .map-caption {
   font-size: 13.5px;
 }
 .map-credit {
-  padding: 4px 14px 10px 14px;
+  margin-top: 4px;
   font-size: 11px;
   opacity: 0.8;
 }

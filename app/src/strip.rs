@@ -31,6 +31,7 @@ impl WeatherStrip {
             .hexpand(true)
             .vexpand(true)
             .focusable(true)
+            .css_classes(["weather-strip"])
             .build();
         area.set_content_height(320);
         area.set_accessible_role(gtk::AccessibleRole::Slider);
@@ -52,9 +53,6 @@ impl WeatherStrip {
                 }
             });
         }
-
-        // Redraw focus ring on focus change (#26)
-        area.connect_has_focus_notify(|w| w.queue_draw());
 
         let pick_index = {
             let state = state.clone();
@@ -296,13 +294,6 @@ fn draw_strip(widget: &gtk::DrawingArea, cr: &cairo::Context, w: f64, h: f64, st
         draw_horizontal(widget, cr, w, h, st, slice, &pal);
     } else {
         draw_vertical(widget, cr, w, h, st, slice, &pal);
-    }
-
-    if widget.has_focus() {
-        cr.set_source_rgba(pal.cursor.0, pal.cursor.1, pal.cursor.2, 0.55);
-        cr.set_line_width(2.0);
-        cr.rectangle(1.0, 1.0, w - 2.0, h - 2.0);
-        let _ = cr.stroke();
     }
 }
 
@@ -1438,7 +1429,7 @@ impl ImminentBar {
             .build();
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let title = gtk::Label::builder()
-            .label("Next 90 min (15m steps)")
+            .label("Next 90 min from now")
             .xalign(0.0)
             .hexpand(true)
             .css_classes(["meta-label"])

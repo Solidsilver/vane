@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vane · Wind in Spokane</title>
+<style>
+:root{color-scheme:light dark;--bg:#edf2f6;--ink:#102335;--sub:#465968;--panel:#fff;--road:#628392;--a:#b5d5f4;--b:#c2e4de;--accent:#0067b7;--wake:#175170}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--ink:#f6faff;--sub:#acb9c5;--panel:#202124;--road:#90b7c2;--a:#1b354f;--b:#183f39;--accent:#88cdff;--wake:#b3e8ff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui;font-variant-numeric:tabular-nums}
+main{width:min(360px,100%);margin:auto}header,section,footer,.key{display:flex;align-items:center;justify-content:space-between}
+header{height:60px;padding:0 14px}h1{font-size:16px;margin:0}small,footer{color:var(--sub);font-size:12px}
+button{font:inherit;color:inherit;background:var(--panel);border:0;cursor:pointer}
+#pause{height:40px;min-width:78px;border-radius:24px;font-weight:600}
+#map{position:relative;aspect-ratio:360/458;background:linear-gradient(165deg,var(--a),var(--b));overflow:hidden}
+svg,canvas,#places{position:absolute;inset:0;width:100%;height:100%}
+#places button{position:absolute;transform:translate(-50%,-50%);padding:5px 9px;border-radius:11px;font-size:12px;font-weight:650;white-space:nowrap;box-shadow:0 1px 4px #0002;min-height:44px}
+#places button[aria-pressed=true]{outline:2px solid var(--accent);outline-offset:2px}
+button span{display:block;font-weight:500;margin-top:2px;color:var(--sub)}
+.key{height:46px;font-size:12px;padding:0 14px;border-bottom:1px solid color-mix(in srgb,var(--ink) 16%,transparent)}
+i{display:inline-block;width:22px;border-top:2px solid;vertical-align:middle;margin-right:5px}i.dash{border-top-style:dashed}
+section{padding:14px 14px 9px}strong{font-size:17px}section small{display:block;margin-top:4px}
+#values{display:flex;gap:20px;padding:0 14px 13px}b{font-size:26px;display:block}b small{font-weight:500}
+footer{padding:12px 14px;background:var(--panel);border-radius:12px}
+</style>
+<main>
+<header><div><h1>Spokane, WA</h1><small>Wind · 14:00 PST · Sample data</small></div><button id="pause">Ⅱ  Pause</button></header>
+<div id="map">
+<svg viewBox="0 0 360 458" fill="none" aria-hidden="true">
+<g stroke="var(--road)" opacity=".28" stroke-linejoin="round">
+<path d="M-6 136L48 152 87 145 121 164 137 200 158 223 176 244 198 244 234 228 296 226 336 212 365 184M135 -4L151 44 144 88 156 142 157 208 167 231 161 258 132 309 122 375 99 468M-9 308L47 289 97 270 136 250 176 244 225 259 254 297 282 319 316 389 357 426" stroke-width="3"/>
+<path d="M323 0V458M0 91H49L91 117 144 88 188 112 247 96 280 99 335 63 363 65M0 365L63 350 123 371 196 341 270 337 302 305 366 298M10 0L47 68 48 152 26 202 47 289 63 350 53 460M207 0L188 112 205 140 176 244 196 341 229 458M292 458L270 337 296 226 280 99 261 0"/>
+<path d="M-5 60Q67 76 66 121T116 186Q140 186 139 226T212 225Q230 208 248 216T318 196L367 178" stroke="#3daaff" stroke-width="5"/>
+</g>
+<g fill="var(--ink)" font-size="11" opacity=".75" text-anchor="middle"><text x="339" y="21">N</text><path d="M339 26l-5 14 5-3 5 3z"/><text x="311" y="435">WA</text><text x="336" y="435">ID</text></g>
+</svg>
+<canvas aria-hidden="true"></canvas><div id="places"></div>
+</div>
+<div class="key"><span><i></i>Steady wind</span><span><i class="dash"></i>Gust range</span><span>Speed in mph</span></div>
+<section><div><strong id="name"></strong><small id="direction"></small></div><strong id="temp"></strong></section>
+<div id="values" aria-live="polite"></div>
+<footer><span>Select a place to compare winds</span><span>Sample map</span></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id),canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d');
+const motion=matchMedia('(prefers-reduced-motion: reduce)'),theme=matchMedia('(prefers-color-scheme: dark)');
+const speeds=[10,12,13,10,8, 16,14,12,9,7, 24,21,15,12,9, 26,25,21,16,13, 21,23,24,21,15];
+const bearings=[213,215,220,239,256, 232,229,220,218,235, 260,247,225,239,254, 269,265,258,250,233, 259,254,251,238,217];
+const extra=[5,8,7,7,5, 9,10,8,5,4, 15,14,11,8,6, 16,17,14,10,7, 12,14,15,11,8];
+const stations=[['Deer Park',140,61,2,27],['Airway Heights',65,239,11,33],['Spokane',174,217,12,32],['Liberty Lake',293,208,14,31],['Cheney',103,346,16,36]];
+const dirs='N NNE NE ENE E ESE SE SSE S SSW SW WSW W WNW NW NNW'.split(' ');
+stations.forEach(([name,x,y,k,temp],j)=>{
+ const el=document.createElement('button'),speed=speeds[k],gust=speed+extra[k],d=Math.round(bearings[k]/22.5);
+ el.style.left=x/3.6+'%';el.style.top=y/4.58+'%';
+ el.innerHTML=name+'<span>'+dirs[d]+' '+speed+' mph</span>';
+ el.onclick=()=>{
+  for(const b of $('places').children)b.setAttribute('aria-pressed',String(b===el));
+  $('name').textContent=name;$('temp').textContent=temp+'°F';
+  $('direction').textContent='From '+dirs[d]+' · blowing toward '+dirs[(d+8)%16];
+  $('values').innerHTML=[['Steady',speed],['Gusts',gust],['Difference','+'+extra[k]]].map(([label,v])=>'<div><small>'+label+'</small><b>'+v+' <small>mph</small></b></div>').join('');
+ };
+ $('places').append(el);if(j===2)el.click();
+});
+let elapsed=0,last=0,id,paused=false;
+function draw(){
+ const style=getComputedStyle(document.body),ink=style.getPropertyValue('--ink'),wake=style.getPropertyValue('--wake');
+ ctx.clearRect(0,0,360,458);ctx.lineCap='round';ctx.lineJoin='round';
+ function path(color,width,...points){
+  ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=width;ctx.moveTo(...points.shift());for(const p of points)ctx.lineTo(...p);ctx.stroke();
+ }
+ for(let i=0;i<60;i++){
+  const row=Math.floor(i/6),col=i%6,x=29+col*60+6*Math.sin(i*73),y=22+row*46+6*Math.cos(i*41);
+  if((x>303&&y<50)||(x>282&&y>410)||stations.some(([,a,b])=>Math.abs(x-a)<(a===65?92:78)&&Math.abs(y-b)<40))continue;
+  const u=x/90,v=y/114.5,c=Math.floor(u),r=Math.floor(v),fx=u-c,fy=v-r;
+  let dx=0,dy=0,gust=0;
+  for(const off of [0,1,5,6]){
+   const k=r*5+c+off,w=(off%5?fx:1-fx)*(off>=5?fy:1-fy),a=bearings[k]*Math.PI/180;
+   dx-=Math.sin(a)*speeds[k]*w;dy+=Math.cos(a)*speeds[k]*w;gust+=(speeds[k]+extra[k])*w;
+  }
+  const speed=Math.hypot(dx,dy),len=1.18*speed,end=1.18*gust;
+  ctx.save();ctx.translate(x,y);ctx.rotate(Math.atan2(dy,dx));ctx.translate(-end/2,0);
+  ctx.globalAlpha=.54;path(wake,1.7,[0,0],[len,0]);
+  ctx.setLineDash([2,3]);path(ink,1.6,[len+3,0],[end,0]);ctx.setLineDash([]);
+  const phase=(elapsed*.0011+i*.618)%1,staticMode=motion.matches||paused;
+  const head=staticMode?len:phase*len;
+  ctx.globalAlpha=staticMode?1:Math.min(1,phase*6,(1-phase)*6);
+  path(ink,2,[staticMode?0:Math.max(0,head-9),0],[head,0]);
+  path(ink,2,[head-4,-3.5],[head,0],[head-4,3.5]);ctx.restore();
+ }
+}
+function frame(t){
+ if(t-last>=48){if(last)elapsed+=Math.min(100,t-last);last=t;draw()}
+ id=requestAnimationFrame(frame);
+}
+function reset(){
+ cancelAnimationFrame(id);last=0;
+ const scale=Math.min(3,devicePixelRatio);canvas.width=360*scale;canvas.height=458*scale;ctx.setTransform(scale,0,0,scale,0,0);
+ $('pause').hidden=motion.matches;$('pause').textContent=paused?'▶  Play':'Ⅱ  Pause';draw();
+ if(!paused&&!motion.matches&&!document.hidden)id=requestAnimationFrame(frame);
+}
+$('pause').onclick=()=>{paused=!paused;reset()};
+for(const m of [motion,theme])m.onchange=reset;
+document.onvisibilitychange=reset;window.onresize=reset;reset();
+</script>
+</html>

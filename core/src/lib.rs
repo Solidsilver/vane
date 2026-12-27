@@ -2,6 +2,7 @@
 //! SQLite WAL cache, bundled offline vector basemap, and IEM/NOAA map layers.
 pub mod basemap;
 pub mod cache;
+pub mod grid;
 pub mod imagery;
 pub mod map;
 pub mod model;
