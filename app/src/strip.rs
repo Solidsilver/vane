@@ -5,7 +5,7 @@ use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use weather_core::model::{BandWidth, HourSlot, Lane, Min15Slot, PrecipKind, Span, Units, WeatherBundle};
-use weather_core::time::{format_day_short, format_hhmm, local_day_index, to_local};
+use weather_core::time::{format_clock, format_day_short, local_day_index, to_local};
 
 #[derive(Clone)]
 pub struct StripState {
@@ -529,7 +529,7 @@ fn draw_vertical(
                     y,
                     9.5,
                     false,
-                    &format!("{:02}:00", dt.hour),
+                    &format_clock(slot.ts, off),
                     HAlign::Left,
                 );
                 left_ys.push(y);
@@ -553,7 +553,7 @@ fn draw_vertical(
                     let lbl = format!(
                         "{} {}",
                         if ev.is_rise { "Rise" } else { "Set" },
-                        format_hhmm(ev.ts, off)
+                        format_clock(ev.ts, off)
                     );
                     cr.set_source_rgb(pal.sun.0, pal.sun.1, pal.sun.2);
                     draw_pango(widget, cr, label_r - 3.0, y, 9.0, false, &lbl, HAlign::Right);
@@ -1099,7 +1099,7 @@ fn draw_horizontal(
                     &format!(
                         "{} {}",
                         if ev.is_rise { "Rise" } else { "Set" },
-                        format_hhmm(ev.ts, off)
+                        format_clock(ev.ts, off)
                     ),
                     HAlign::Center,
                 );
@@ -1387,9 +1387,9 @@ fn draw_horizontal(
             Span::Days2 => format!(
                 "{} {}",
                 format_day_short(slice[i].ts, off),
-                format_hhmm(slice[i].ts, off)
+                format_clock(slice[i].ts, off)
             ),
-            Span::Hours12 => format_hhmm(slice[i].ts, off),
+            Span::Hours12 => format_clock(slice[i].ts, off),
         };
         cr.set_source_rgb(pal.low.0, pal.low.1, pal.low.2);
         draw_pango(widget, cr, x_at(i), h - 10.0, 9.0, false, &lbl, HAlign::Center);

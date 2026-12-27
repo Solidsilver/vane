@@ -1,4 +1,6 @@
 //! Atomic persistent settings in ~/.config/vane/settings.json.
+use gtk::gio;
+use gtk::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -14,6 +16,8 @@ pub struct Settings {
     /// Opt-in GeoClue2 GPS location (#13).
     pub use_gps: bool,
     pub units: Units,
+    /// 12-hour times. Follows the system until the user picks.
+    pub twelve_hour: Option<bool>,
     pub band: BandWidth,
     pub span: Span,
     pub lane: Lane,
@@ -28,6 +32,7 @@ impl Default for Settings {
             places: vec![spokane],
             use_gps: false,
             units: Units::default(),
+            twelve_hour: None,
             band: BandWidth::Wide80,
             span: Span::Hours12,
             lane: Lane::Precip,
@@ -93,6 +98,17 @@ impl Settings {
         file.write_all(&serde_json::to_vec_pretty(self)?)?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)
+    }
+
+    pub fn is_twelve_hour(&self) -> bool {
+        const SCHEMA: &str = "org.gnome.desktop.interface";
+        const KEY: &str = "clock-format";
+        self.twelve_hour.unwrap_or_else(|| {
+            // Asking for a missing schema or key would end the app
+            gio::SettingsSchemaSource::default()
+                .and_then(|s| s.lookup(SCHEMA, true))
+                .is_some_and(|s| s.has_key(KEY) && gio::Settings::new(SCHEMA).string(KEY) == "12h")
+        })
     }
 
     pub fn active_place(&self) -> Place {

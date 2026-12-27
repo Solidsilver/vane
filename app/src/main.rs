@@ -21,7 +21,9 @@ use weather_core::model::{
     Alert, AlertSeverity, BandWidth, Lane, Place, Span, Units, WeatherBundle, aqi_category,
     format_honest_temp,
 };
-use weather_core::time::{format_age, format_alert_window, format_hhmm, honest_time_label, now_unix};
+use weather_core::time::{
+    format_age, format_alert_window, format_clock, honest_time_label, now_unix, set_twelve_hour,
+};
 
 const APP_ID: &str = "io.github.solidsilver.Vane";
 /// Where the data comes from, with the links its licenses ask for.
@@ -216,6 +218,11 @@ impl Ui {
     fn build_and_show(app: &adw::Application) {
         #[allow(unused_mut)]
         let mut settings = Settings::load();
+        #[cfg(feature = "look")]
+        if let Ok(v) = std::env::var("WEATHER_LOOK_CLOCK") {
+            settings.twelve_hour = Some(v == "12");
+        }
+        set_twelve_hour(settings.is_twelve_hour());
 
         #[cfg(feature = "look")]
         let (look_scene, default_w, default_h) = {
@@ -952,7 +959,7 @@ impl Ui {
                     "{}, feels {:.0}°  Measured {} at {}",
                     obs.condition,
                     feels,
-                    format_hhmm(obs.observed_at, bundle.utc_offset_sec),
+                    format_clock(obs.observed_at, bundle.utc_offset_sec),
                     obs.station_id
                 )
             } else {
@@ -1011,7 +1018,7 @@ impl Ui {
         } else if !bundle.alerts_ok && bundle.place.is_us() {
             let checked = bundle
                 .alerts_checked_at
-                .map(|t| format_hhmm(t, bundle.utc_offset_sec))
+                .map(|t| format_clock(t, bundle.utc_offset_sec))
                 .unwrap_or_else(|| "never".into());
             self.offline_label
                 .set_label(&format!("Alerts unavailable, last checked {checked}"));
@@ -1065,7 +1072,7 @@ impl Ui {
         } else {
             format!(
                 "Updated {}",
-                format_hhmm(bundle.fetched_at, bundle.utc_offset_sec)
+                format_clock(bundle.fetched_at, bundle.utc_offset_sec)
             )
         });
 
@@ -1490,6 +1497,25 @@ impl Ui {
             });
         }
         pref_group.add(&units_row);
+
+        let clock_row = adw::SwitchRow::builder()
+            .title("24-hour time")
+            .subtitle("15:30 (off uses 3:30pm)")
+            .active(!st_snap.is_twelve_hour())
+            .build();
+        {
+            let ui = self.clone();
+            clock_row.connect_active_notify(move |r| {
+                {
+                    let mut st = ui.settings.borrow_mut();
+                    st.twelve_hour = Some(!r.is_active());
+                    st.save();
+                }
+                set_twelve_hour(!r.is_active());
+                ui.render();
+            });
+        }
+        pref_group.add(&clock_row);
 
         let band_row = adw::SwitchRow::builder()
             .title("Wide uncertainty band (80%)")

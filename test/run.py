@@ -4,7 +4,7 @@ import os, pathlib, subprocess, sys, time
 LOOK = pathlib.Path("/look")
 bad = []
 
-def shot(name, scene="snow", dark=True, span="12h", lane="precip", sheet="", scrub=None, width=None, height=None, layer="", tap="", step=None, gusts=False, menu=False, details=False):
+def shot(name, scene="snow", dark=True, span="12h", lane="precip", sheet="", scrub=None, width=None, height=None, layer="", tap="", step=None, gusts=False, menu=False, details=False, clock="24"):
     env = dict(
         os.environ,
         WEATHER_FONTS="/fonts",
@@ -13,6 +13,7 @@ def shot(name, scene="snow", dark=True, span="12h", lane="precip", sheet="", scr
         WEATHER_LOOK_LANE=lane,
         ADW_DEBUG_COLOR_SCHEME="prefer-dark" if dark else "default",
     )
+    env["WEATHER_LOOK_CLOCK"] = clock
     if sheet:
         env["WEATHER_LOOK_SHEET"] = sheet
     if layer:
@@ -50,6 +51,7 @@ if "wide" in sys.argv:
     # A desktop-sized window, run by its own compositor
     shot("spokane-map-wide", sheet="map", layer="precip", width=1200, height=760, tap="46.95,-117.9")
     shot("spokane-map-wide-light", sheet="map", layer="speed", gusts=True, dark=False, width=1200, height=760)
+    shot("spokane-12-hour-wide", clock="12", width=1200, height=760)
     print("FAILED: " + ", ".join(bad) if bad else "PASSED")
     sys.exit()
 
@@ -58,6 +60,10 @@ shot("spokane-snow-light", scene="snow", dark=False, span="12h", lane="precip")
 shot("spokane-scrubbed", scene="snow", dark=True, span="12h", lane="precip", scrub=4)
 shot("spokane-2d-dark", scene="snow", dark=True, span="2d", lane="precip")
 shot("spokane-10d-dark", scene="snow", dark=True, span="10d", lane="precip")
+shot("spokane-12-hour", clock="12")
+shot("spokane-12-hour-2d", span="2d", clock="12")
+shot("spokane-12-hour-map", sheet="map", layer="smoke", clock="12")
+shot("spokane-12-hour-alert", sheet="alert", clock="12")
 shot("spokane-smoke-aqi", scene="smoke", dark=True, span="12h", lane="aqi")
 shot("spokane-storm-wind", scene="storm", dark=True, span="12h", lane="wind")
 shot("spokane-offline", scene="offline", dark=True, span="12h", lane="precip")

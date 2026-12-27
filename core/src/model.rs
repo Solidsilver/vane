@@ -1,5 +1,5 @@
 //! Domain model and honest-reading helpers for Vane.
-use crate::time::{format_hhmm, local_day_index, weekday_short};
+use crate::time::{format_clock, local_day_index, weekday_short};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -501,7 +501,7 @@ impl WeatherBundle {
             if now_wet {
                 return match slice.iter().skip(1).find(|h| h.may_be_dry()) {
                     Some(h) if h.precip_known => {
-                        format!("{kind} easing around {}", format_hhmm(h.ts, self.utc_offset_sec))
+                        format!("{kind} easing around {}", format_clock(h.ts, self.utc_offset_sec))
                     }
                     Some(_) => format!("{kind} now, later hours not reported"),
                     None => format!("{kind} continuing through today"),
@@ -527,7 +527,7 @@ impl WeatherBundle {
                 Some(h) if h.precip_known => {
                     format!(
                         "{kind} tapering around {}",
-                        format_hhmm(h.ts, self.utc_offset_sec)
+                        format_clock(h.ts, self.utc_offset_sec)
                     )
                 }
                 Some(_) => format!("{kind} now, later hours not reported"),
@@ -540,7 +540,7 @@ impl WeatherBundle {
             .find(|h| h.precip_mm >= 0.2 || h.precip_p90_mm >= 0.8)
         {
             let kind = wet.precip_kind.noun();
-            let time = format_hhmm(wet.ts, self.utc_offset_sec);
+            let time = format_clock(wet.ts, self.utc_offset_sec);
             if wet.precip_mm < 0.15 {
                 return format!("Chance of {} around {time}", kind.to_lowercase());
             }
@@ -555,7 +555,7 @@ impl WeatherBundle {
         if let Some(w) = freezing_cross {
             return format!(
                 "Drops below freezing around {}",
-                format_hhmm(w[1].ts, self.utc_offset_sec)
+                format_clock(w[1].ts, self.utc_offset_sec)
             );
         }
 

@@ -19,7 +19,7 @@ use weather_core::imagery::{self, Goes, Latest, RADAR_FRAMES, RadarSector};
 use weather_core::map::{Bounds, DEFAULT_ZOOM, TileSpot, Viewport};
 use weather_core::model::{Alert, Place, PrecipKind, Units, deg_to_cardinal};
 use weather_core::overlays::{self, MapAlert, MapAlerts, Smoke, SmokeDensity};
-use weather_core::time::{format_age, format_day_short, format_hhmm, now_unix, to_local};
+use weather_core::time::{format_age, format_clock, format_day_short, now_unix, to_local};
 
 const WORKERS: usize = 3;
 /// The overlay is drawn this much larger than the map, so short pans need no redraw.
@@ -1857,7 +1857,7 @@ impl MapView {
             if let Some(e) = &latest.error {
                 let age = format_age(latest.ts, now);
                 return Some((
-                    format!("{e}. {what} from {}, {age}.", format_hhmm(latest.ts, off)),
+                    format!("{e}. {what} from {}, {age}.", format_clock(latest.ts, off)),
                     true,
                 ));
             }
@@ -2002,7 +2002,7 @@ impl MapView {
             s if s > NOW => format!("In {} h", s - NOW),
             _ => format_age(ts, self.now()),
         };
-        let latest = |l: &Latest| format_hhmm(l.ts, off);
+        let latest = |l: &Latest| format_clock(l.ts, off);
         let source = match self.fill.get() {
             Fill::Precip if step == NOW => self
                 .radar
@@ -2019,12 +2019,16 @@ impl MapView {
                 .map(|(g, l)| format!("{} {}", g.name(), latest(l))),
             // The analysis day is a UTC date
             Fill::Smoke if step <= NOW => self.smoke.borrow().value.as_ref().map(|k| match k.window() {
-                Some((a, b)) => format!(
-                    "seen {} {} to {}",
-                    format_day_short(a, off),
-                    format_hhmm(a, off),
-                    format_hhmm(b, off)
-                ),
+                Some((a, b)) => {
+                    let day = format_day_short(a, off);
+                    // Today goes without saying, and the line is short
+                    let day = if day == format_day_short(self.now(), off) {
+                        String::new()
+                    } else {
+                        day + " "
+                    };
+                    format!("seen {day}{} to {}", format_clock(a, off), format_clock(b, off))
+                }
                 None => format!("seen {} (UTC day)", format_day_short(k.day, 0)),
             }),
             Fill::Smoke => Some("PM2.5 forecast, µg/m³".into()),
@@ -2033,11 +2037,11 @@ impl MapView {
         };
         let caption = source.map_or(when.clone(), |s| format!("{when} · {s}"));
         ui.caption.set_label(&caption);
-        ui.time.set_label(&format_hhmm(ts, off));
+        ui.time.set_label(&format_clock(ts, off));
         ui.slider
             .update_property(&[gtk::accessible::Property::ValueText(&format!(
                 "{}, {caption}",
-                format_hhmm(ts, off)
+                format_clock(ts, off)
             ))]);
         ui.about
             .set_label(match (ui.streaks_btn.is_active(), ui.gusts_btn.is_active()) {
@@ -2611,7 +2615,7 @@ impl MapView {
         for step in NOW + 1..=LAST {
             let t = self.time_of(step);
             if to_local(t, off).hour.is_multiple_of(6) {
-                put(&format_hhmm(t, off), x(step as f64));
+                put(&format_clock(t, off), x(step as f64));
             }
         }
         Ok(())

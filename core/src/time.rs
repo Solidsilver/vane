@@ -1,4 +1,5 @@
 //! Pure-Rust calendar, ISO-8601 parsing, and local-offset formatting.
+use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_unix() -> i64 {
@@ -124,9 +125,29 @@ pub fn weekday_short(weekday: u8) -> &'static str {
     }
 }
 
-pub fn format_hhmm(ts: i64, utc_offset_sec: i32) -> String {
+thread_local! {
+    /// Times are only put into words on the main thread, so this stays there.
+    static TWELVE_HOUR: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Shows times on this thread as `3:10pm` rather than `15:10`.
+pub fn set_twelve_hour(on: bool) {
+    TWELVE_HOUR.set(on);
+}
+
+/// `15:10` or `3:10pm`. A whole hour is `15:00` or `3pm`.
+pub fn format_clock(ts: i64, utc_offset_sec: i32) -> String {
     let dt = to_local(ts, utc_offset_sec);
-    format!("{:02}:{:02}", dt.hour, dt.minute)
+    if !TWELVE_HOUR.get() {
+        return format!("{:02}:{:02}", dt.hour, dt.minute);
+    }
+    let half = if dt.hour < 12 { "am" } else { "pm" };
+    match (dt.hour % 12, dt.minute) {
+        (0, 0) => format!("12{half}"),
+        (h, 0) => format!("{h}{half}"),
+        (0, m) => format!("12:{m:02}{half}"),
+        (h, m) => format!("{h}:{m:02}{half}"),
+    }
 }
 
 pub fn format_day_short(ts: i64, utc_offset_sec: i32) -> String {
@@ -134,14 +155,13 @@ pub fn format_day_short(ts: i64, utc_offset_sec: i32) -> String {
     format!("{} {}", weekday_short(dt.weekday), dt.day)
 }
 
-pub fn format_day_hhmm(ts: i64, utc_offset_sec: i32) -> String {
+pub fn format_day_clock(ts: i64, utc_offset_sec: i32) -> String {
     let dt = to_local(ts, utc_offset_sec);
     format!(
-        "{} {}, {:02}:{:02}",
+        "{} {}, {}",
         weekday_short(dt.weekday),
         dt.day,
-        dt.hour,
-        dt.minute
+        format_clock(ts, utc_offset_sec)
     )
 }
 
@@ -158,8 +178,7 @@ pub fn part_of_day(hour: u8) -> &'static str {
 /// Honest timestamp label: real clock for Now, exact time within 72 h, part-of-day past day 3.
 pub fn honest_time_label(ts: i64, now_ts: i64, utc_offset_sec: i32, is_now: bool) -> String {
     if is_now {
-        let dt = to_local(now_ts, utc_offset_sec);
-        return format!("Now, {:02}:{:02}", dt.hour, dt.minute);
+        return format!("Now, {}", format_clock(now_ts, utc_offset_sec));
     }
 
     let dt = to_local(ts, utc_offset_sec);
@@ -167,25 +186,13 @@ pub fn honest_time_label(ts: i64, now_ts: i64, utc_offset_sec: i32, is_now: bool
     let day_diff = local_day_index(ts, utc_offset_sec) - now_day;
 
     if day_diff < 0 {
-        format!(
-            "{} {}, {:02}:{:02}",
-            weekday_short(dt.weekday),
-            dt.day,
-            dt.hour,
-            dt.minute
-        )
+        format_day_clock(ts, utc_offset_sec)
     } else if day_diff == 0 {
-        format!("Today, {:02}:{:02}", dt.hour, dt.minute)
+        format!("Today, {}", format_clock(ts, utc_offset_sec))
     } else if day_diff == 1 {
-        format!("Tomorrow, {:02}:{:02}", dt.hour, dt.minute)
+        format!("Tomorrow, {}", format_clock(ts, utc_offset_sec))
     } else if day_diff <= 3 {
-        format!(
-            "{} {}, {:02}:{:02}",
-            weekday_short(dt.weekday),
-            dt.day,
-            dt.hour,
-            dt.minute
-        )
+        format_day_clock(ts, utc_offset_sec)
     } else {
         format!(
             "{} {}, {}",
@@ -201,7 +208,7 @@ pub fn format_alert_window(onset: i64, ends: Option<i64>, utc_offset_sec: i32) -
     match ends {
         None => format!(
             "From {} until further notice",
-            format_day_hhmm(onset, utc_offset_sec)
+            format_day_clock(onset, utc_offset_sec)
         ),
         Some(end_ts) => {
             let end_day = local_day_index(end_ts, utc_offset_sec);
@@ -209,14 +216,14 @@ pub fn format_alert_window(onset: i64, ends: Option<i64>, utc_offset_sec: i32) -
                 format!(
                     "{}, {} to {}",
                     format_day_short(onset, utc_offset_sec),
-                    format_hhmm(onset, utc_offset_sec),
-                    format_hhmm(end_ts, utc_offset_sec)
+                    format_clock(onset, utc_offset_sec),
+                    format_clock(end_ts, utc_offset_sec)
                 )
             } else {
                 format!(
                     "{} to {}",
-                    format_day_hhmm(onset, utc_offset_sec),
-                    format_day_hhmm(end_ts, utc_offset_sec)
+                    format_day_clock(onset, utc_offset_sec),
+                    format_day_clock(end_ts, utc_offset_sec)
                 )
             }
         }
@@ -250,6 +257,21 @@ mod tests {
             (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.weekday),
             (2026, 12, 26, 14, 30, 6)
         );
+    }
+
+    #[test]
+    fn twelve_hour_clock_turns_over_at_noon_and_midnight() {
+        let day = 20_000 * 86_400;
+        let times = |on| {
+            set_twelve_hour(on);
+            [0, 5, 9 * 60, 12 * 60, 12 * 60 + 30, 15 * 60 + 5, 23 * 60 + 59]
+                .map(|min| format_clock(day + min * 60, 0))
+        };
+        let twelve = ["12am", "12:05am", "9am", "12pm", "12:30pm", "3:05pm", "11:59pm"];
+        assert_eq!(times(true), twelve);
+        assert!(honest_time_label(day, day + 15 * 3600, 0, true).ends_with(", 3pm"));
+        let full = ["00:00", "00:05", "09:00", "12:00", "12:30", "15:05", "23:59"];
+        assert_eq!(times(false), full);
     }
 
     #[test]
