@@ -18,9 +18,9 @@ Vane's own code, app icon, and layers icon are under the [GPL, version 3 or late
 
 | What | Where | Source and terms |
 | --- | --- | --- |
-| City names, positions, and populations | `core/data/basemap.bin`, `design/mockups/*.html` | [GeoNames](https://www.geonames.org/) `cities5000`, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Vane filters, reprojects and rounds the data |
-| Coast, lakes, rivers, borders, roads | `core/data/basemap.bin`, `design/mockups/*.html` | [Natural Earth](https://www.naturalearthdata.com/about/terms-of-use/), public domain. Simplified |
-| US county lines | `core/data/basemap.bin`, `design/mockups/*.html` | [US Census Bureau](https://www.census.gov/geographies/mapping-files/time-series/geo/cartographic-boundary.html) cartographic boundaries 2023, public domain. Simplified |
+| City names, positions, and populations | `core/data/basemap.bin` | [GeoNames](https://www.geonames.org/) `cities5000`, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Vane filters, reprojects and rounds the data |
+| Coast, lakes, rivers, borders, roads | `core/data/basemap.bin` | [Natural Earth](https://www.naturalearthdata.com/about/terms-of-use/), public domain. Simplified |
+| US county lines | `core/data/basemap.bin` | [US Census Bureau](https://www.census.gov/geographies/mapping-files/time-series/geo/cartographic-boundary.html) cartographic boundaries 2023, public domain. Simplified |
 | Radar and satellite color tables | `core/data/n0q.pal`, `core/data/goes_ir.pal` | [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/), whose [data is public domain](https://mesonet.agron.iastate.edu/disclaimer.php). Used to turn image colors back into readings |
 | Sofia Sans Extra Condensed | `pkg/fonts` | The Sofia Sans Project Authors, [SIL Open Font License 1.1](pkg/fonts/SofiaSans-OFL.txt) |
 
