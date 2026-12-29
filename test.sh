@@ -50,6 +50,7 @@ cat /tmp/out; tail -1 /tmp/out | grep -qx PASSED' "$1" "$2"
 }
 
 sh cargo.sh fmt --all --check
+sh cargo.sh fetch --locked # once, so the parts below do not unpack the same crates over each other
 begin lint sh cargo.sh clippy --workspace --all-targets --all-features --target-dir target/lint -- -D warnings
 begin unit-tests sh cargo.sh test --workspace --release
 begin metadata metadata
