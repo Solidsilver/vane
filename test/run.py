@@ -3,8 +3,20 @@ import os, pathlib, subprocess, sys, time
 
 LOOK = pathlib.Path("/look")
 bad = []
+# "2/4" runs every fourth check, starting with the second. The rest run beside it, in their own containers.
+part, parts = (int(n) for n in (sys.argv[1] if "/" in sys.argv[-1] else "1/1").split("/"))
+seen = 0
 
-def shot(name, scene="snow", dark=True, span="12h", lane="precip", sheet="", scrub=None, width=None, height=None, layer="", tap="", step=None, gusts=False, menu=False, details=False, clock="24"):
+
+def mine():
+    global seen
+    seen += 1
+    return seen % parts == part % parts
+
+
+def shot(name, scene="snow", dark=True, span="12h", lane="precip", sheet="", scrub=None, width=None, height=None, layer="", tap="", step=None, gusts=False, menu=False, details=False, clock="24", start=None, busy=False, alerts=""):
+    if not mine():
+        return
     env = dict(
         os.environ,
         WEATHER_FONTS="/fonts",
@@ -28,6 +40,13 @@ def shot(name, scene="snow", dark=True, span="12h", lane="precip", sheet="", scr
         env["WEATHER_LOOK_OPEN"] = "1"
     if gusts:
         env["WEATHER_LOOK_GUSTS"] = "1"
+    if start is not None:
+        env["WEATHER_LOOK_START"] = str(start)
+    if alerts:
+        env["WEATHER_LOOK_ALERTS"] = "/test/alerts.json"
+        env["WEATHER_LOOK_ALERT"] = alerts
+    if busy:
+        env["WEATHER_LOOK_BUSY"] = "1"
     if scrub is not None:
         env["WEATHER_LOOK_SCRUB"] = str(scrub)
     if width:
@@ -52,6 +71,9 @@ if "wide" in sys.argv:
     shot("spokane-map-wide", sheet="map", layer="precip", width=1200, height=760, tap="46.95,-117.9")
     shot("spokane-map-wide-light", sheet="map", layer="speed", gusts=True, dark=False, width=1200, height=760)
     shot("spokane-12-hour-wide", clock="12", width=1200, height=760)
+    shot("spokane-2d-wide", span="2d", scrub=30, clock="12", width=1200, height=760)
+    shot("spokane-10d-wide-light", span="10d", dark=False, width=1200, height=760)
+    shot("alerts-wide", sheet="alert", alerts="0,0", width=1200, height=760)
     print("FAILED: " + ", ".join(bad) if bad else "PASSED")
     sys.exit()
 
@@ -64,6 +86,14 @@ shot("spokane-12-hour", clock="12")
 shot("spokane-12-hour-2d", span="2d", clock="12")
 shot("spokane-12-hour-map", sheet="map", layer="smoke", clock="12")
 shot("spokane-12-hour-alert", sheet="alert", clock="12")
+shot("spokane-2d-scrubbed", span="2d", scrub=31, clock="12")
+shot("spokane-10d-scrubbed", span="10d", scrub=100, clock="12")
+shot("spokane-later", span="24", start=60, clock="12")
+shot("spokane-5d", span="120", dark=False, lane="wind")
+shot("spokane-updating", span="2d", busy=True, clock="12")
+shot("spokane-range", span="2d", sheet="range", clock="12")
+shot("spokane-range-light", span="72", sheet="range", dark=False)
+shot("spokane-pressure", span="2d", lane="pressure")
 shot("spokane-smoke-aqi", scene="smoke", dark=True, span="12h", lane="aqi")
 shot("spokane-storm-wind", scene="storm", dark=True, span="12h", lane="wind")
 shot("spokane-offline", scene="offline", dark=True, span="12h", lane="precip")
@@ -71,6 +101,12 @@ shot("missoula-uncached", scene="uncached", dark=True)
 shot("spokane-places-sheet", scene="snow", dark=True, sheet="places")
 shot("spokane-places-light", scene="snow", dark=False, sheet="places")
 shot("spokane-alert-sheet", scene="snow", dark=True, sheet="alert")
+shot("credits", sheet="credits")
+shot("credits-light", sheet="credits", dark=False)
+# Real alerts for one spot in San Francisco: the first, then one further down, scrolled
+shot("alerts-first", sheet="alert", alerts="0,0", clock="12")
+shot("alerts-scrolled", sheet="alert", alerts="2,160", clock="12")
+shot("alerts-light", sheet="alert", alerts="1,0", clock="12", dark=False)
 
 # The map: every color in both themes, past and future, a tapped point, and a tapped warning.
 # Steps are 10 minutes up to 12 (now), then hours.
@@ -87,6 +123,9 @@ shot("spokane-map-clouds-later", sheet="map", layer="clouds", step=20)
 shot("spokane-map-point", sheet="map", layer="precip", step=6, tap="46.95,-117.9")
 shot("spokane-map-point-edge", sheet="map", layer="precip", tap="47.0,-115.6", dark=False)
 shot("spokane-map-point-near", sheet="map", layer="temp", tap="47.55,-117.3")
+shot("spokane-map-point-smoke", sheet="map", layer="smoke", tap="47.2,-119.2")
+shot("spokane-map-point-speed", sheet="map", layer="speed", tap="46.3,-117.9", dark=False)
+shot("spokane-map-alert-light", sheet="map", layer="precip", tap="46.9,-118.8", dark=False)
 shot("spokane-map-alert", sheet="map", layer="precip", tap="46.9,-118.8")
 shot("spokane-map-alert-details", sheet="map", layer="precip", tap="46.9,-118.8", details=True)
 shot("spokane-map-menu", sheet="map", layer="smoke", menu=True)
@@ -105,7 +144,8 @@ def map_is_freed():
         bad.append("map leak")
 
 
-map_is_freed()
+if mine():
+    map_is_freed()
 
 
 def window_is_freed():
@@ -121,6 +161,7 @@ def window_is_freed():
         bad.append("window leak")
 
 
-window_is_freed()
+if mine():
+    window_is_freed()
 
 print("FAILED: " + ", ".join(bad) if bad else "PASSED")

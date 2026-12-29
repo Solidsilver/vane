@@ -1,4 +1,7 @@
 //! Vane — a tool-grade weather instrument for Linux phones and desktops.
+mod alert_sheet;
+mod credits;
+mod glyph;
 mod location;
 mod map_canvas;
 mod map_draw;
@@ -7,38 +10,29 @@ mod map_fixture;
 mod map_view;
 mod map_wind;
 mod notify;
+mod range;
 mod settings;
 mod strip;
 
 use adw::prelude::*;
+use glyph::{Icon, Sky};
 use gtk::{gdk, gio, glib};
+use range::{Ask, RangeSheet};
 use settings::Settings;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use strip::{ImminentBar, StripState, WeatherStrip};
+use strip::{Show, StripState, Touched, WeatherStrip};
 use weather_core::cache::Cache;
 use weather_core::model::{
-    Alert, AlertSeverity, BandWidth, Lane, Place, Span, Units, WeatherBundle, aqi_category,
-    format_honest_temp,
+    Alert, AlertSeverity, BandWidth, Lane, Place, Reach, Units, WeatherBundle, aqi_category,
+    format_honest_temp, length_words,
 };
 use weather_core::time::{
-    format_age, format_alert_window, format_clock, honest_time_label, now_unix, set_twelve_hour,
+    format_age, format_clock, format_day_clock, format_day_short, honest_time_label, local_day_index,
+    now_unix, set_twelve_hour,
 };
 
 const APP_ID: &str = "io.github.solidsilver.Vane";
-/// Where the data comes from, with the links its licenses ask for.
-const CREDITS: &str = concat!(
-    "Forecast and air quality: <a href=\"https://open-meteo.com/\">Open-Meteo.com</a> ",
-    "(<a href=\"https://creativecommons.org/licenses/by/4.0/\">CC BY 4.0</a>), with air quality from ",
-    "<a href=\"https://ads.atmosphere.copernicus.eu/\">CAMS</a>. Vane works out the ranges and averages ",
-    "between points.\n",
-    "Alerts and measurements: <a href=\"https://www.weather.gov/\">National Weather Service</a>\n",
-    "Radar and satellite: NOAA, via <a href=\"https://mesonet.agron.iastate.edu/\">Iowa Environmental Mesonet</a>\n",
-    "Smoke: <a href=\"https://www.ospo.noaa.gov/products/land/hms.html\">NOAA Hazard Mapping System</a>\n",
-    "Map: <a href=\"https://www.naturalearthdata.com/\">Natural Earth</a>, US Census Bureau, and ",
-    "<a href=\"https://www.geonames.org/\">GeoNames</a> ",
-    "(<a href=\"https://creativecommons.org/licenses/by/4.0/\">CC BY 4.0</a>, simplified)"
-);
 /// When every place was last checked for alerts in the background.
 const LAST_CHECK_KV: &str = "last_alert_check";
 const FONT_FILE: &str = "SofiaSansExtraCondensed.ttf";
@@ -180,7 +174,9 @@ struct Ui {
     pages: gtk::Stack,
     settings: RefCell<Settings>,
     bundle: RefCell<Option<Rc<WeatherBundle>>>,
-    selected: Cell<Option<usize>>,
+    /// The hour picked, or `None` for now.
+    selected: Cell<Option<i64>>,
+    reach: Cell<Reach>,
     offline_error: RefCell<Option<String>>,
     gps_status: RefCell<Option<String>>,
     /// Alerts for the active place while it has no forecast, and when they were checked.
@@ -195,22 +191,28 @@ struct Ui {
 
     hero_temp: gtk::Label,
     time_label: gtk::Label,
-    now_pill: gtk::Button,
-    now_slot: gtk::Stack,
+    now_btn: gtk::Button,
+    refresh_btn: gtk::Button,
+    /// Refresh, a spinner, or Now, all in one place.
+    side: gtk::Stack,
+    sky: gtk::DrawingArea,
+    sky_shown: Rc<Cell<Option<(Sky, bool)>>>,
     summary_label: gtk::Label,
     meta_label: gtk::Label,
     alert_btn: gtk::Button,
     alert_label: gtk::Label,
+    alert_when: gtk::Label,
     alert_more: gtk::Label,
     offline_box: gtk::Box,
     offline_label: gtk::Label,
     retry_btn: gtk::Button,
     reading_btns: Vec<(Lane, gtk::ToggleButton, gtk::Label, gtk::Label)>,
-    imminent_bar: ImminentBar,
     strip: WeatherStrip,
+    range_sheet: RangeSheet,
+    range_btn: gtk::Button,
+    range_label: gtk::Label,
     place_name: gtk::Label,
     place_sub: gtk::Label,
-    span_group: adw::ToggleGroup,
     tx: async_channel::Sender<WorkerMsg>,
 }
 
@@ -227,10 +229,10 @@ impl Ui {
         #[cfg(feature = "look")]
         let (look_scene, default_w, default_h) = {
             if let Ok(sp) = std::env::var("WEATHER_LOOK_SPAN") {
-                settings.span = match sp.as_str() {
-                    "2d" => Span::Days2,
-                    "10d" => Span::Days10,
-                    _ => Span::Hours12,
+                settings.range = match sp.as_str() {
+                    "2d" => 48,
+                    "10d" => 240,
+                    h => h.parse().unwrap_or(12),
                 };
             }
             if let Ok(ln) = std::env::var("WEATHER_LOOK_LANE") {
@@ -280,16 +282,6 @@ impl Ui {
             .ellipsize(pango::EllipsizeMode::End)
             .css_classes(["time-label"])
             .build();
-        let now_pill = gtk::Button::builder()
-            .label("Now")
-            .css_classes(["now-pill"])
-            .build();
-        let now_slot = gtk::Stack::builder()
-            .hhomogeneous(false)
-            .valign(gtk::Align::Start)
-            .build();
-        now_slot.add_named(&gtk::Box::new(gtk::Orientation::Horizontal, 0), Some("empty"));
-        now_slot.add_named(&now_pill, Some("now"));
         let summary_label = gtk::Label::builder()
             .label("Loading forecast…")
             .xalign(0.0)
@@ -301,8 +293,6 @@ impl Ui {
         let meta_label = gtk::Label::builder()
             .label("")
             .xalign(0.0)
-            .wrap(true)
-            .lines(2)
             .ellipsize(pango::EllipsizeMode::End)
             .css_classes(["meta-label"])
             .build();
@@ -312,21 +302,24 @@ impl Ui {
             .hexpand(true)
             .ellipsize(pango::EllipsizeMode::End)
             .build();
-        // Its own label, so a long headline never cuts off the count
+        let alert_when = gtk::Label::new(None);
         let alert_more = gtk::Label::builder()
             .css_classes(["alert-more"])
+            .valign(gtk::Align::Center)
             .visible(false)
             .build();
-        let alert_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let alert_row = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+        alert_row.append(&Icon::Warning.image(19));
         alert_row.append(&alert_label);
+        alert_row.append(&alert_when);
         alert_row.append(&alert_more);
         let alert_btn = gtk::Button::builder()
             .child(&alert_row)
             .css_classes(["alert-pill"])
             .visible(false)
-            .margin_start(14)
-            .margin_end(14)
-            .margin_bottom(4)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_bottom(2)
             .build();
 
         // Status / offline banner
@@ -352,7 +345,6 @@ impl Ui {
         let readings_bar = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .homogeneous(true)
-            .spacing(3)
             .css_classes(["readings-bar"])
             .build();
         let mut reading_btns: Vec<(Lane, gtk::ToggleButton, gtk::Label, gtk::Label)> = Vec::new();
@@ -365,9 +357,8 @@ impl Ui {
                 .valign(gtk::Align::Center)
                 .build();
             let title = gtk::Label::builder()
-                .label(lane.short_title(settings.units))
+                .label(lane.name())
                 .css_classes(["reading-title"])
-                .ellipsize(pango::EllipsizeMode::End)
                 .build();
             let val = gtk::Label::builder()
                 .label("—")
@@ -389,21 +380,18 @@ impl Ui {
             reading_btns.push((lane, btn, title, val));
         }
 
-        let imminent_bar = ImminentBar::new();
-
         let scrub_slot: Rc<RefCell<std::rc::Weak<Ui>>> = Rc::default();
         let strip = {
             let scrub_slot = scrub_slot.clone();
-            WeatherStrip::new(move |idx| {
-                let ui = scrub_slot.borrow().upgrade();
-                if let Some(ui) = ui {
-                    ui.selected.set(idx);
-                    ui.render();
-                }
-            })
+            WeatherStrip::new(move |touched| with(&scrub_slot.borrow(), |ui| ui.touched(touched)))
         };
 
-        // Bottom dock: centered city/time + 12h/2d/10d + explicit "Radar" button (#25)
+        let range_sheet = {
+            let ui_slot = scrub_slot.clone();
+            RangeSheet::new(move |ask| with(&ui_slot.borrow(), |ui| ui.range_asked(ask)))
+        };
+
+        // Dock: the place and how old its weather is, the graph's range, and the map
         let place_name = gtk::Label::builder()
             .label(&settings.active_place().name)
             .xalign(0.0)
@@ -429,66 +417,131 @@ impl Ui {
             .css_classes(["place-btn"])
             .build();
 
-        let span_group = adw::ToggleGroup::new();
-        span_group.set_homogeneous(false);
-        for sp in [Span::Hours12, Span::Days2, Span::Days10] {
-            let t = adw::Toggle::builder().label(sp.label()).name(sp.label()).build();
-            span_group.add(t);
-        }
-        span_group.set_active(match settings.span {
-            Span::Hours12 => 0,
-            Span::Days2 => 1,
-            Span::Days10 => 2,
-        });
-
-        let radar_btn = gtk::Button::builder()
-            .label("Map")
-            .tooltip_text("Wind, precipitation, clouds, smoke, and temperature map")
-            .css_classes(["radar-btn"])
+        // One spot beside the place: refresh, a spinner while it runs, and the way back to now
+        let refresh_btn = gtk::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .tooltip_text("Refresh")
+            .css_classes(["dock-side"])
             .build();
+        refresh_btn.update_property(&[gtk::accessible::Property::Label("Refresh")]);
+        let spinner = adw::Spinner::builder()
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .width_request(20)
+            .height_request(20)
+            .build();
+        let busy = gtk::Box::builder().css_classes(["dock-side"]).build();
+        spinner.set_hexpand(true);
+        busy.append(&spinner);
+        let now_btn = gtk::Button::builder()
+            .label("Now")
+            .tooltip_text("Back to now")
+            .css_classes(["dock-side", "now"])
+            .build();
+        let side = gtk::Stack::builder()
+            .hexpand(false)
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(120)
+            .build();
+        side.add_named(&refresh_btn, Some("refresh"));
+        side.add_named(&busy, Some("busy"));
+        side.add_named(&now_btn, Some("now"));
+        let place_box = gtk::Box::builder().hexpand(true).build();
+        place_box.append(&place_btn);
+        place_box.append(&side);
+
+        let range_label = gtk::Label::new(Some(&length_words(settings.range)));
+        let range_row = gtk::Box::builder().spacing(7).halign(gtk::Align::Center).build();
+        range_row.append(&range_label);
+        range_row.append(&Icon::Up.image(15));
+        let range_btn = gtk::Button::builder()
+            .child(&range_row)
+            .tooltip_text("Choose how much time the graph shows")
+            .css_classes(["range-btn"])
+            .build();
+
+        let map_btn = gtk::Button::builder()
+            .child(&Icon::Map.image(21))
+            .tooltip_text("Map")
+            .css_classes(["map-btn"])
+            .build();
+        map_btn.update_property(&[gtk::accessible::Property::Label("Map")]);
 
         let dock = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(6)
             .css_classes(["dock"])
             .build();
-        dock.append(&place_btn);
-        dock.append(&span_group);
-        dock.append(&radar_btn);
+        dock.append(&place_box);
+        dock.append(&range_btn);
+        dock.append(&map_btn);
 
-        let time_and_summary = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        time_and_summary.set_hexpand(true);
-        time_and_summary.append(&time_label);
-        time_and_summary.append(&header_text_slot(&summary_label, "summary-label"));
-
-        let time_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        time_row.append(&time_and_summary);
-        time_row.append(&now_slot);
-
-        let header_right = gtk::Box::builder()
+        let words = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(2)
-            .hexpand(true)
+            .spacing(1)
             .valign(gtk::Align::Center)
             .build();
-        header_right.append(&time_row);
-        header_right.append(&header_text_slot(&meta_label, "meta-label"));
+        words.append(&time_label);
+        words.append(&summary_label);
+        words.append(&meta_label);
+        // Room for a two-line summary at all times, so picking an hour never resizes the graph
+        let room = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(1)
+            .hexpand(true)
+            .build();
+        for (class, text) in [
+            ("time-label", "\u{a0}"),
+            ("summary-label", "\u{a0}\n\u{a0}"),
+            ("meta-label", "\u{a0}"),
+        ] {
+            room.append(&unseen(class, text));
+        }
+        let words_slot = gtk::Overlay::builder().child(&room).build();
+        words_slot.add_overlay(&words);
+        words_slot.set_clip_overlay(&words, true);
+        // As wide as two digits, so the text beside it stays put from 9° to 10° and from 28° to 31°
+        let hero_slot = gtk::Overlay::builder().child(&unseen("hero-temp", "88°")).build();
+        hero_slot.add_overlay(&hero_temp);
+        hero_slot.set_measure_overlay(&hero_temp, true);
+
+        let sky_shown: Rc<Cell<Option<(Sky, bool)>>> = Rc::default();
+        let sky = gtk::DrawingArea::builder()
+            .content_width(46)
+            .content_height(46)
+            .valign(gtk::Align::Center)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        {
+            let shown = sky_shown.clone();
+            sky.set_draw_func(move |_, cr, w, h| {
+                if let Some((sky, day)) = shown.get() {
+                    let dark = adw::StyleManager::default().is_dark();
+                    sky.draw(cr, f64::from(w) / 2.0, f64::from(h) / 2.0, 44.0, day, dark);
+                }
+            });
+        }
 
         let header = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(12)
+            .spacing(14)
             .css_classes(["weather-header"])
             .build();
-        header.append(&hero_temp);
-        header.append(&header_right);
+        header.append(&hero_slot);
+        header.append(&words_slot);
+        header.append(&sky);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&header);
         root.append(&alert_btn);
         root.append(&offline_box);
-        root.append(&readings_bar);
-        root.append(&imminent_bar.container);
-        root.append(&strip.widget);
+        // The range sheet covers the readings and the end of the graph, never the dock
+        let graph = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        graph.append(&strip.widget);
+        graph.append(&readings_bar);
+        let graph = gtk::Overlay::builder().child(&graph).vexpand(true).build();
+        graph.add_overlay(&range_sheet.widget);
+        root.append(&graph);
         root.append(&dock);
         // The map slides up over this as a page of its own
         let pages = gtk::Stack::builder().transition_duration(260).build();
@@ -498,6 +551,7 @@ impl Ui {
         let ui = Rc::new(Self {
             window: window.clone(),
             pages,
+            reach: Cell::new(Reach::from_now(settings.range)),
             settings: RefCell::new(settings),
             bundle: RefCell::new(None),
             selected: Cell::new(None),
@@ -512,22 +566,27 @@ impl Ui {
             fixed_now: Cell::new(None),
             hero_temp,
             time_label,
-            now_pill,
-            now_slot,
+            now_btn,
+            refresh_btn,
+            side,
+            sky,
+            sky_shown,
             summary_label,
             meta_label,
             alert_btn,
             alert_label,
+            alert_when,
             alert_more,
             offline_box,
             offline_label,
             retry_btn,
             reading_btns,
-            imminent_bar,
             strip,
+            range_sheet,
+            range_btn,
+            range_label,
             place_name,
             place_sub,
-            span_group,
             tx,
         });
         *scrub_slot.borrow_mut() = Rc::downgrade(&ui);
@@ -538,12 +597,13 @@ impl Ui {
         // Wire interactive events
         {
             let ui_cb = Rc::downgrade(&ui);
-            ui.now_pill.connect_clicked(move |_| {
-                with(&ui_cb, |ui| {
-                    ui.selected.set(None);
-                    ui.render();
-                })
-            });
+            ui.now_btn
+                .connect_clicked(move |_| with(&ui_cb, |ui| ui.touched(Touched::Picked(None))));
+        }
+        {
+            let ui_cb = Rc::downgrade(&ui);
+            ui.refresh_btn
+                .connect_clicked(move |_| with(&ui_cb, |ui| ui.trigger_fetch()));
         }
         {
             let ui_cb = Rc::downgrade(&ui);
@@ -570,21 +630,37 @@ impl Ui {
         }
         {
             let ui_cb = Rc::downgrade(&ui);
-            ui.span_group.connect_active_notify(move |tg| {
-                let Some(ui_cb) = ui_cb.upgrade() else { return };
-                let sp = match tg.active() {
-                    1 => Span::Days2,
-                    2 => Span::Days10,
-                    _ => Span::Hours12,
-                };
-                {
-                    let mut st = ui_cb.settings.borrow_mut();
-                    st.span = sp;
-                    st.save();
-                }
-                ui_cb.selected.set(None);
-                ui_cb.render();
+            ui.range_btn.connect_clicked(move |_| {
+                with(&ui_cb, |ui| {
+                    let open = !ui.range_sheet.is_open();
+                    ui.range_sheet.open(open);
+                })
             });
+        }
+        {
+            let ui_cb = Rc::downgrade(&ui);
+            ui.range_sheet.widget.connect_reveal_child_notify(move |r| {
+                with(&ui_cb, |ui| {
+                    if r.reveals_child() {
+                        ui.range_btn.add_css_class("open");
+                    } else {
+                        ui.range_btn.remove_css_class("open");
+                    }
+                })
+            });
+        }
+        {
+            let ui_cb = Rc::downgrade(&ui);
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            keys.connect_key_pressed(move |_, key, _, _| match ui_cb.upgrade() {
+                Some(ui) if key == gdk::Key::Escape && ui.range_sheet.is_open() => {
+                    ui.range_sheet.open(false);
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            });
+            root.add_controller(keys);
         }
         {
             let ui_cb = Rc::downgrade(&ui);
@@ -592,7 +668,7 @@ impl Ui {
         }
         {
             let ui_cb = Rc::downgrade(&ui);
-            radar_btn.connect_clicked(move |_| with(&ui_cb, |ui| ui.open_map(map_draw::Fill::None)));
+            map_btn.connect_clicked(move |_| with(&ui_cb, |ui| ui.open_map(map_draw::Fill::None)));
         }
         {
             let ui_cb = Rc::downgrade(&ui);
@@ -678,13 +754,13 @@ impl Ui {
                                 continue;
                             }
                             ui.fetching.set(false);
+                            ui.refresh_btn.set_sensitive(true);
                             ui.retry_btn.set_sensitive(true);
                             ui.retry_btn.set_label("Retry");
                             match *result {
                                 Ok(bundle) => {
                                     *ui.offline_error.borrow_mut() = None;
                                     *ui.bundle.borrow_mut() = Some(Rc::new(bundle));
-                                    ui.selected.set(None);
                                 }
                                 Err(err) => *ui.offline_error.borrow_mut() = Some(err),
                             }
@@ -741,7 +817,25 @@ impl Ui {
             if let Ok(scrub_s) = std::env::var("WEATHER_LOOK_SCRUB")
                 && let Ok(idx) = scrub_s.parse::<usize>()
             {
-                ui.selected.set(Some(idx));
+                let hour = ui
+                    .bundle
+                    .borrow()
+                    .as_ref()
+                    .and_then(|b| b.hours.get(idx).map(|h| h.ts));
+                ui.selected.set(hour);
+            }
+            #[cfg(feature = "look")]
+            {
+                if let Some(start) = std::env::var("WEATHER_LOOK_START")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                {
+                    ui.reach.set(Reach {
+                        start,
+                        ..ui.reach.get()
+                    });
+                }
+                ui.fetching.set(std::env::var_os("WEATHER_LOOK_BUSY").is_some());
             }
             ui.render();
 
@@ -750,6 +844,8 @@ impl Ui {
                 glib::idle_add_local_once(move || match sheet.as_str() {
                     "places" => ui_cb.open_places_sheet(),
                     "alert" => ui_cb.open_alert_sheet(),
+                    "credits" => credits::present(&ui_cb.window),
+                    "range" => ui_cb.range_sheet.open(true),
                     #[cfg(feature = "look")]
                     "map" => {
                         let layer = std::env::var("WEATHER_LOOK_LAYER").unwrap_or_default();
@@ -805,6 +901,10 @@ impl Ui {
         let place = self.settings.borrow().active_place();
         *self.offline_error.borrow_mut() = None;
         self.selected.set(None);
+        self.reach.set(Reach {
+            start: 0.0,
+            ..self.reach.get()
+        });
         // Replaces the old city's weather even when there is nothing for the new one
         let cache = Cache::open_default().ok();
         let cached = cache
@@ -816,17 +916,110 @@ impl Ui {
         self.trigger_fetch();
     }
 
+    /// How old the weather is, or that new weather is on its way, and which button sits beside it.
+    fn show_status(&self) {
+        let now = self.effective_now();
+        let age = self
+            .bundle
+            .borrow()
+            .as_ref()
+            .map(|b| format_age(b.fetched_at, now));
+        let busy = self.fetching.get();
+        self.place_sub.set_label(match &age {
+            _ if busy => "Updating…",
+            Some(age) => age,
+            None if self.offline_error.borrow().is_some() => "Offline",
+            None => "",
+        });
+        if busy {
+            self.place_sub.add_css_class("busy");
+        } else {
+            self.place_sub.remove_css_class("busy");
+        }
+        let elsewhere = age.is_some() && (self.selected.get().is_some() || self.reach.get().start > 0.0);
+        self.side.set_visible_child_name(if elsewhere {
+            "now"
+        } else if busy {
+            "busy"
+        } else {
+            "refresh"
+        });
+    }
+
+    fn touched(&self, touched: Touched) {
+        match touched {
+            Touched::Picked(hour) => {
+                self.range_sheet.open(false);
+                self.selected.set(hour);
+                let reach = self.reach.get();
+                self.reach.set(match hour {
+                    Some(ts) => {
+                        // The keyboard can go past the end of the graph
+                        let first = self
+                            .bundle
+                            .borrow()
+                            .as_ref()
+                            .and_then(|b| b.next_hours(self.effective_now(), 0).first().map(|h| h.ts));
+                        first.map_or(reach, |f| reach.showing((ts - f) as f64 / 3600.0))
+                    }
+                    None => Reach { start: 0.0, ..reach },
+                });
+            }
+            Touched::Restored(hour) => self.selected.set(hour),
+            Touched::Moved(reach) => self.reach.set(reach),
+            Touched::Settled(reach) => {
+                self.reach.set(reach);
+                self.save_range(reach.hours.round() as u32);
+            }
+        }
+        self.render();
+    }
+
+    fn save_range(&self, hours: u32) {
+        let mut st = self.settings.borrow_mut();
+        if st.range != hours {
+            st.range = hours;
+            st.save();
+        }
+    }
+
+    fn range_asked(&self, ask: Ask) {
+        match ask {
+            Ask::Length(hours) => {
+                let reach = Reach {
+                    hours: f64::from(hours),
+                    ..self.reach.get()
+                };
+                self.reach.set(reach.moved(0.0));
+                self.save_range(hours);
+            }
+            Ask::Keep(keep) => {
+                let hours = Reach::nearest(self.reach.get().hours);
+                let mut st = self.settings.borrow_mut();
+                st.keep_range(hours, keep);
+                st.save();
+            }
+            Ask::Show(show) => {
+                let mut st = self.settings.borrow_mut();
+                (st.show_daylight, st.show_clouds, st.show_band) = (show.daylight, show.clouds, show.band);
+                st.save();
+            }
+        }
+        self.render();
+    }
+
     fn trigger_fetch(&self) {
         let gen_id = self.fetch_gen.get().wrapping_add(1);
         self.fetch_gen.set(gen_id);
         self.fetching.set(true);
+        self.refresh_btn.set_sensitive(false);
         self.retry_btn.set_sensitive(false);
         self.retry_btn.set_label("…");
 
         let place = self.settings.borrow().active_place();
         let was_gps = place.is_gps;
         let tx = self.tx.clone();
-        self.place_sub.set_label("Updating…");
+        self.show_status();
 
         std::thread::spawn(move || {
             let cache = Cache::open_default().ok();
@@ -871,38 +1064,40 @@ impl Ui {
             self.hero_temp.set_label("—");
             self.hero_temp.remove_css_class("range");
             self.time_label.set_label("Now");
-            self.now_slot.set_visible_child_name("empty");
+            self.sky_shown.set(None);
+            self.sky.queue_draw();
             self.strip.clear();
             for (lane, btn, title, val) in &self.reading_btns {
-                title.set_label(lane.short_title(st.units));
+                title.set_label(lane.name());
                 btn.set_active(*lane == st.lane);
                 val.set_label("—");
                 val.remove_css_class("aqi-warn");
             }
             self.show_alert_pill(&self.current_alerts(now));
-            self.imminent_bar.update(None, dark);
             if let Some(err) = self.offline_error.borrow().as_ref() {
                 self.summary_label.set_label("Could not load forecast");
                 self.meta_label.set_label(err);
-                self.place_sub.set_label("Offline");
                 self.offline_label.set_label(err);
                 self.offline_box.set_visible(true);
             } else {
                 self.summary_label.set_label("Loading forecast…");
                 self.meta_label.set_label("");
-                self.place_sub.set_label("Updating…");
                 self.offline_box.set_visible(false);
             }
+            self.show_status();
+            self.show_range(&st, None);
             return;
         };
 
-        let slice = bundle.slice_for_span(now, st.span);
-        if slice.is_empty() {
-            return;
+        // A picked hour that has passed gives way to now
+        let picked = self.selected.get().and_then(|ts| bundle.hour_at(ts, now));
+        let is_scrubbed = picked.is_some();
+        if !is_scrubbed {
+            self.selected.set(None);
         }
-        let idx = self.selected.get().unwrap_or(0).min(slice.len() - 1);
-        let is_scrubbed = self.selected.get().is_some();
-        let slot = &slice[idx];
+        let Some(slot) = picked.or_else(|| bundle.next_hours(now, 0).first()) else {
+            return;
+        };
         let stale = bundle.is_stale(now);
         let expired = bundle.is_expired(now);
 
@@ -926,8 +1121,11 @@ impl Ui {
             (slot.temp_c, lo, hi, false)
         };
 
+        // A picked hour has its range spelled out below, so the number keeps one shape while dragging
         let temp_text = if expired {
             "—".into()
+        } else if is_scrubbed {
+            format!("{:.0}°", st.units.temp(mid_c))
         } else {
             format_honest_temp(mid_c, lo_c, hi_c, st.units, force_range)
         };
@@ -945,69 +1143,44 @@ impl Ui {
             honest_time_label(slot.ts, now, bundle.utc_offset_sec, !is_scrubbed)
         };
         self.time_label.set_label(&time_str);
-        self.now_slot
-            .set_visible_child_name(if is_scrubbed { "now" } else { "empty" });
+        let words = match fresh_obs {
+            _ if is_scrubbed || expired => None,
+            Some(o) if !stale => Sky::reported(&o.condition),
+            _ => None,
+        };
+        let sky = words.or_else(|| Sky::over(std::slice::from_ref(slot)));
+        self.sky_shown
+            .set(sky.filter(|_| !expired).map(|s| (s, slot.is_day)));
+        self.sky.queue_draw();
 
-        if !is_scrubbed {
-            self.summary_label
-                .set_label(&bundle.next_change_summary(now, st.units));
-            let meta = if let Some(obs) = fresh_obs
-                && !stale
-            {
-                let feels = st.units.temp(obs.feels_like_c.unwrap_or(obs.temp_c));
-                format!(
-                    "{}, feels {:.0}°  Measured {} at {}",
-                    obs.condition,
-                    feels,
-                    format_clock(obs.observed_at, bundle.utc_offset_sec),
-                    obs.station_id
-                )
-            } else {
-                format!(
-                    "{}, feels {}  Dew point {}",
-                    slot.condition_word(),
-                    degrees(slot.feels_c, st.units),
-                    degrees(slot.dew_point_c, st.units)
-                )
-            };
-            self.meta_label.set_label(&meta);
-        } else {
-            let cond = slot.condition_word();
-            let p_str = if !slot.precip_known {
-                ", precipitation not reported".into()
-            } else if slot.precip_mm >= 0.05 {
-                format!(
-                    ", {} {}",
-                    st.units.format_precip_rate(slot.precip_mm),
-                    st.units.precip_unit()
-                )
-            } else if slot.precip_p90_mm >= 0.25 {
-                format!(
-                    ", up to {} {}",
-                    st.units.format_precip_rate(slot.precip_p90_mm),
-                    st.units.precip_unit()
-                )
-            } else {
-                String::new()
-            };
-            self.summary_label.set_label(&format!("{cond}{p_str}"));
-            let (b_lo, b_hi) = slot.temp_band_c(st.band);
+        if is_scrubbed {
+            self.summary_label.set_label(slot.condition_word());
+            let (lo, hi) = slot.temp_band_c(st.band);
             self.meta_label.set_label(&format!(
-                "Feels {}  {} {:.0}–{:.0}°  Dew {}",
+                "Feels {} · likely {:.0}–{:.0}°",
                 degrees(slot.feels_c, st.units),
-                if slot.spread_estimated { "About" } else { "Range" },
-                st.units.temp(b_lo),
-                st.units.temp(b_hi),
-                degrees(slot.dew_point_c, st.units)
+                st.units.temp(lo),
+                st.units.temp(hi),
             ));
+        } else {
+            self.summary_label.set_label(&bundle.next_change_summary(now));
+            let feels = match fresh_obs {
+                Some(o) if !stale => Some(o.feels_like_c.unwrap_or(o.temp_c)),
+                _ => slot.feels_c,
+            };
+            self.meta_label.set_label(&if expired {
+                String::new()
+            } else {
+                format!("Feels {}", degrees(feels, st.units))
+            });
         }
 
         self.show_alert_pill(&self.current_alerts(now));
 
         // Honest status / offline / alerts-unavailable bar (C1)
         if let Some(err) = self.offline_error.borrow().as_ref() {
-            self.offline_label
-                .set_label(&format!("Cached {} — {err}", format_age(bundle.fetched_at, now)));
+            // The dock says how old the weather is
+            self.offline_label.set_label(err);
             self.offline_box.set_visible(true);
         } else if stale {
             self.offline_label.set_label(&format!(
@@ -1029,7 +1202,7 @@ impl Ui {
 
         // Update 5 reading ToggleButtons
         for (lane, btn, title, val) in &self.reading_btns {
-            title.set_label(lane.short_title(st.units));
+            title.set_label(lane.name());
             if btn.is_active() != (*lane == st.lane) {
                 btn.set_active(*lane == st.lane);
             }
@@ -1062,19 +1235,9 @@ impl Ui {
             }
         }
 
-        // The short-range card describes the live forecast while the graph is being explored.
-        self.imminent_bar.update(bundle.imminent_precip(now), dark);
-
-        // Bottom dock city + clear status
         self.place_name.set_label(&bundle.place.name);
-        self.place_sub.set_label(&if stale {
-            format!("Stale {}", format_age(bundle.fetched_at, now))
-        } else {
-            format!(
-                "Updated {}",
-                format_clock(bundle.fetched_at, bundle.utc_offset_sec)
-            )
-        });
+        self.show_status();
+        self.show_range(&st, Some(&bundle));
 
         // Update strip canvas with zero bundle cloning (Rc::clone) (#16)
         self.strip.update(StripState {
@@ -1082,11 +1245,39 @@ impl Ui {
             now_ts: now,
             units: st.units,
             band: st.band,
-            span: st.span,
+            reach: self.reach.get(),
             lane: st.lane,
+            show: shown(&st),
             dark,
             selected: self.selected.get(),
         });
+    }
+
+    /// The range button, and its sheet while that is open.
+    fn show_range(&self, st: &Settings, bundle: Option<&WeatherBundle>) {
+        let reach = self.reach.get();
+        let hours = Reach::nearest(reach.hours);
+        self.range_label.set_label(&length_words(hours));
+        let until = bundle
+            .and_then(|b| {
+                let (slice, _) = b.hours_in(self.effective_now(), reach);
+                let name = |ts| {
+                    let off = b.utc_offset_sec;
+                    if local_day_index(ts, off) == local_day_index(self.effective_now(), off) {
+                        format_clock(ts, off)
+                    } else {
+                        format_day_clock(ts, off)
+                    }
+                };
+                let from = if reach.start == 0.0 {
+                    "Now".into()
+                } else {
+                    name(slice.first()?.ts)
+                };
+                Some(format!("{from} to {}", name(slice.last()?.ts)))
+            })
+            .unwrap_or_default();
+        self.range_sheet.update(hours, &until, &st.ranges, shown(st));
     }
 
     /// Unexpired alerts for the active place, most pressing first, with or without a forecast.
@@ -1108,8 +1299,17 @@ impl Ui {
     fn show_alert_pill(&self, alerts: &[Alert]) {
         self.alert_btn.set_visible(!alerts.is_empty());
         if let Some(first) = alerts.first() {
-            self.alert_label.set_label(&first.headline);
-            self.alert_more.set_label(&format!("+{} more", alerts.len() - 1));
+            let off = self
+                .bundle
+                .borrow()
+                .as_ref()
+                .map_or_else(device_utc_offset, |b| b.utc_offset_sec);
+            self.alert_label.set_label(&first.event);
+            self.alert_when
+                .set_label(&alert_when(first, self.effective_now(), off));
+            self.alert_more.set_label(&alerts.len().to_string());
+            self.alert_btn
+                .set_tooltip_text(Some(&format!("{} weather alerts", alerts.len())));
             self.alert_more.set_visible(alerts.len() > 1);
         }
     }
@@ -1207,7 +1407,8 @@ impl Ui {
                 fill,
                 show_alerts: Box::new(move |alerts| {
                     if let Some(w) = window.upgrade() {
-                        present_alerts_dialog(&w, alerts, offset);
+                        let now = fixed_now.unwrap_or_else(now_unix);
+                        alert_sheet::present(&w, alerts, offset, now);
                     }
                 }),
             },
@@ -1215,12 +1416,23 @@ impl Ui {
     }
 
     fn open_alert_sheet(&self) {
+        #[cfg(feature = "look")]
+        if let Ok(path) = std::env::var("WEATHER_LOOK_ALERTS") {
+            // Real alerts, saved from NWS
+            let text = std::fs::read_to_string(path).unwrap();
+            let now = 1_798_580_640;
+            let all =
+                weather_core::nws::parse_alerts_geojson(&serde_json::from_str(&text).unwrap(), now).unwrap();
+            alert_sheet::present(&self.window, &all, -8 * 3600, now);
+            return;
+        }
         let alerts = self.current_alerts(self.effective_now());
         if alerts.is_empty() {
             return;
         }
         let offset = self.bundle.borrow().as_ref().map(|b| b.utc_offset_sec);
-        present_alerts_dialog(&self.window, &alerts, offset.unwrap_or_else(device_utc_offset));
+        let offset = offset.unwrap_or_else(device_utc_offset);
+        alert_sheet::present(&self.window, &alerts, offset, self.effective_now());
     }
 
     /// How long ago every place was checked in the background, if ever.
@@ -1255,28 +1467,11 @@ impl Ui {
     fn open_places_sheet(self: &Rc<Self>) {
         let dialog = adw::Dialog::builder()
             .title("Places & settings")
-            .content_width(sheet_width(&self.window))
+            .content_width(alert_sheet::sheet_width(&self.window))
             .content_height(560)
             .build();
 
         let header = adw::HeaderBar::new();
-        let refresh_btn = gtk::Button::builder()
-            .icon_name("view-refresh-symbolic")
-            .tooltip_text("Refresh now")
-            .css_classes(["touch-icon"])
-            .build();
-        header.pack_end(&refresh_btn);
-        {
-            let ui = self.clone();
-            let dlg_weak = dialog.downgrade();
-            refresh_btn.connect_clicked(move |_| {
-                ui.trigger_fetch();
-                if let Some(d) = dlg_weak.upgrade() {
-                    d.close();
-                }
-            });
-        }
-
         let content = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(14)
@@ -1576,16 +1771,24 @@ impl Ui {
             .subtitle(glib::markup_escape_text(&source_text))
             .build();
         src_group.add(&src_row);
+        if let Some(b) = self.bundle.borrow().as_ref()
+            && let Some(o) = &b.observation
+        {
+            src_group.add(
+                &adw::ActionRow::builder()
+                    .title(format!(
+                        "Measured {}",
+                        format_clock(o.observed_at, b.utc_offset_sec)
+                    ))
+                    .subtitle(glib::markup_escape_text(&format!(
+                        "{} ({})",
+                        o.station_name, o.station_id
+                    )))
+                    .build(),
+            );
+        }
         content.append(&src_group);
-        content.append(
-            &gtk::Label::builder()
-                .label(CREDITS)
-                .use_markup(true)
-                .wrap(true)
-                .xalign(0.0)
-                .css_classes(["credits"])
-                .build(),
-        );
+        content.append(&credits::group());
 
         let scroll = gtk::ScrolledWindow::builder()
             .child(&content)
@@ -1623,104 +1826,36 @@ impl Drop for Ui {
     }
 }
 
-/// Lists ALL active/upcoming NWS alerts (not just the first one — C6), with proper multi-day dates and no pre-selection.
-/// Reserve two lines in the label's font so selecting an hour cannot resize the graph.
-fn header_text_slot(label: &gtk::Label, class: &str) -> gtk::Overlay {
-    let measure = gtk::Label::builder()
-        .label("\u{a0}\n\u{a0}")
-        .css_classes([class])
+/// Takes up the room of `text` in the font of `class`, without showing or saying it.
+fn unseen(class: &str, text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .opacity(0.0)
+        .css_classes([class, "unseen"])
         .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
-    let slot = gtk::Overlay::builder().child(&measure).build();
-    slot.add_overlay(label);
-    slot.set_clip_overlay(label, true);
-    slot
+        .build()
 }
 
-/// Give portrait phone sheets the full window width while keeping desktop dialogs compact.
-fn sheet_width(parent: &impl IsA<gtk::Widget>) -> i32 {
-    let (width, height) = (parent.width(), parent.height());
-    if (1..600).contains(&width) && width < height {
-        width
-    } else {
-        360
+fn shown(st: &Settings) -> Show {
+    Show {
+        daylight: st.show_daylight,
+        clouds: st.show_clouds,
+        band: st.show_band,
     }
 }
 
-fn present_alerts_dialog(parent: &impl IsA<gtk::Widget>, alerts: &[Alert], offset: i32) {
-    let title = if alerts.len() == 1 {
-        alerts[0].event.clone()
-    } else {
-        format!("Weather alerts ({})", alerts.len())
-    };
-    let dialog = adw::Dialog::builder()
-        .title(title)
-        .content_width(sheet_width(parent))
-        .content_height(500)
-        .build();
-
-    let header = adw::HeaderBar::new();
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .css_classes(["sheet-content"])
-        .build();
-
-    for alert in alerts {
-        let card = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .css_classes(["alert-card"])
-            .build();
-
-        let headline = gtk::Label::builder()
-            .label(&alert.headline)
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["summary-label"])
-            .build();
-        let window_lbl = gtk::Label::builder()
-            .label(format!(
-                "{}  {}",
-                format_alert_window(alert.onset, alert.ends, offset),
-                alert.area
-            ))
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["meta-label"])
-            .build();
-        let desc = gtk::Label::builder()
-            .label(&alert.description)
-            .xalign(0.0)
-            .wrap(true)
-            .build();
-
-        card.append(&headline);
-        card.append(&window_lbl);
-        card.append(&desc);
-
-        if let Some(inst) = &alert.instruction {
-            let inst_hdr = gtk::Label::builder()
-                .label("Precautionary actions")
-                .xalign(0.0)
-                .css_classes(["time-label"])
-                .margin_top(4)
-                .build();
-            let inst_lbl = gtk::Label::builder().label(inst).xalign(0.0).wrap(true).build();
-            card.append(&inst_hdr);
-            card.append(&inst_lbl);
+/// `to 10pm`, `to Mon 28`, or `from 2am`.
+fn alert_when(a: &Alert, now: i64, off: i32) -> String {
+    let near = |ts: i64| {
+        if local_day_index(ts, off) == local_day_index(now, off) {
+            format_clock(ts, off)
+        } else {
+            format_day_short(ts, off)
         }
-        content.append(&card);
+    };
+    match a.ends {
+        _ if now < a.onset => format!("from {}", near(a.onset)),
+        Some(end) => format!("to {}", near(end)),
+        None => String::new(),
     }
-
-    let scroll = gtk::ScrolledWindow::builder()
-        .child(&content)
-        .vexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .build();
-    let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header);
-    toolbar.set_content(Some(&scroll));
-    dialog.set_child(Some(&toolbar));
-    dialog.present(Some(parent));
 }

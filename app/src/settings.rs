@@ -6,7 +6,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use weather_core::cache::{home_path, private_dir};
-use weather_core::model::{BandWidth, Lane, Place, Span, Units};
+use weather_core::model::{BandWidth, Lane, Place, Reach, Units};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,7 +19,13 @@ pub struct Settings {
     /// 12-hour times. Follows the system until the user picks.
     pub twelve_hour: Option<bool>,
     pub band: BandWidth,
-    pub span: Span,
+    /// Hours on the graph.
+    pub range: u32,
+    /// Lengths kept as buttons, shortest first.
+    pub ranges: Vec<u32>,
+    pub show_daylight: bool,
+    pub show_clouds: bool,
+    pub show_band: bool,
     pub lane: Lane,
     pub alert_notifications: bool,
 }
@@ -34,7 +40,11 @@ impl Default for Settings {
             units: Units::default(),
             twelve_hour: None,
             band: BandWidth::Wide80,
-            span: Span::Hours12,
+            range: 48,
+            ranges: vec![12, 48, 240],
+            show_daylight: true,
+            show_clouds: false,
+            show_band: true,
             lane: Lane::Precip,
             alert_notifications: true,
         }
@@ -58,6 +68,8 @@ impl Settings {
                         parsed.active_place_id = sp.id.clone();
                         parsed.places.push(sp);
                     }
+                    parsed.range = Reach::nearest(f64::from(parsed.range));
+                    parsed.ranges.retain(|h| Reach::LENGTHS.contains(h));
                     return parsed;
                 }
                 Err(e) => {
@@ -109,6 +121,15 @@ impl Settings {
                 .and_then(|s| s.lookup(SCHEMA, true))
                 .is_some_and(|s| s.has_key(KEY) && gio::Settings::new(SCHEMA).string(KEY) == "12h")
         })
+    }
+
+    /// Keeps a length as a button, or removes it.
+    pub fn keep_range(&mut self, hours: u32, keep: bool) {
+        self.ranges.retain(|h| *h != hours);
+        if keep {
+            self.ranges.push(hours);
+            self.ranges.sort_unstable();
+        }
     }
 
     pub fn active_place(&self) -> Place {

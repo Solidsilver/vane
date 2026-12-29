@@ -1,5 +1,6 @@
 //! Pure-Rust weather engine for Vane: NWS observations & alerts, Open-Meteo ensemble & AQI,
 //! SQLite WAL cache, bundled offline vector basemap, and IEM/NOAA map layers.
+pub mod alert_text;
 pub mod basemap;
 pub mod cache;
 pub mod grid;
@@ -229,15 +230,11 @@ mod tests {
             *early.lock().unwrap() = Some(a.len())
         })
         .unwrap();
-        println!(
-            "{}; {}",
-            b.model_summary,
-            b.next_change_summary(now_unix(), Default::default())
-        );
+        println!("{}; {}", b.model_summary, b.next_change_summary(now_unix()));
         println!("{:?}\n{:?}", b.observation, b.hours.last().unwrap());
         assert_eq!(*early.lock().unwrap(), Some(b.alerts.len()));
         assert!(b.alerts_ok && b.obs_ok && b.has_ensemble);
-        let next10 = b.slice_for_span(now_unix(), model::Span::Days10);
+        let next10 = b.next_hours(now_unix(), 240);
         assert_eq!(next10.len(), 241);
         assert!(
             next10

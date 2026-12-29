@@ -1,4 +1,5 @@
 //! Cairo drawing for the map: base tiles, the color layers, borders, hazards, names, and legends.
+use crate::glyph::Icon;
 use gtk::cairo::{self, Context, Format, ImageSurface, LineCap, LineJoin};
 use gtk::{gdk, glib};
 use std::f64::consts::TAU;
@@ -24,12 +25,12 @@ pub enum Fill {
 
 impl Fill {
     pub const ALL: [Self; 6] = [
-        Self::None,
         Self::Precip,
         Self::Clouds,
         Self::Smoke,
         Self::Temp,
         Self::Speed,
+        Self::None,
     ];
 
     /// Short names for the screenshot runs.
@@ -57,20 +58,14 @@ impl Fill {
         }
     }
 
-    /// Markup, with the links the sources ask for.
-    pub fn credit(self) -> Option<&'static str> {
+    pub fn icon(self) -> Icon {
         match self {
-            Self::Precip => Some(
-                "Radar: NOAA via <a href=\"https://mesonet.agron.iastate.edu/\">Iowa Environmental Mesonet</a>",
-            ),
-            Self::Clouds => Some(
-                "Satellite: NOAA via <a href=\"https://mesonet.agron.iastate.edu/\">Iowa Environmental Mesonet</a>",
-            ),
-            Self::Smoke => Some(
-                "Smoke: <a href=\"https://www.ospo.noaa.gov/products/land/hms.html\">NOAA</a> and \
-                 <a href=\"https://ads.atmosphere.copernicus.eu/\">CAMS</a>",
-            ),
-            Self::None | Self::Temp | Self::Speed => None,
+            Self::None => Icon::Nothing,
+            Self::Precip => Icon::Drop,
+            Self::Clouds => Icon::Cloud,
+            Self::Smoke => Icon::Smoke,
+            Self::Temp => Icon::Thermometer,
+            Self::Speed => Icon::Gauge,
         }
     }
 }
@@ -479,8 +474,8 @@ pub struct Scene<'a> {
     pub place: (&'a str, f64, f64),
     /// Readings under the place's name.
     pub lines: Vec<String>,
-    /// The tapped point and its readings.
-    pub pin: Option<(f64, f64, Vec<String>)>,
+    /// The tapped point.
+    pub pin: Option<(f64, f64)>,
     /// How far `view` reaches past the visible map on each side.
     pub margin: f64,
     /// Not moving, so text can avoid the map's edges and what floats over it.
@@ -597,9 +592,8 @@ pub fn under(cr: &Context, s: &Scene) -> Result<(), cairo::Error> {
 
 type Area = (f64, f64, f64, f64);
 
-/// What lies over the streaks: names, the place's readings, and the pin. Returns where the text went, and
-/// where the pin's readings are.
-pub fn over(cr: &Context, s: &Scene) -> Result<(Vec<Area>, Option<Area>), cairo::Error> {
+/// What lies over the streaks: names, the place's readings, and the pin. Returns where the text went.
+pub fn over(cr: &Context, s: &Scene) -> Result<Vec<Area>, cairo::Error> {
     let v = &s.view;
     let p = palette(s.dark);
     let mut text = Text {
@@ -609,8 +603,8 @@ pub fn over(cr: &Context, s: &Scene) -> Result<(Vec<Area>, Option<Area>), cairo:
         drawn: Vec::new(),
     };
     let (px, py) = v.to_screen(s.place.1, s.place.2);
-    if let Some((lat, lon, _)) = &s.pin {
-        let (x, y) = v.to_screen(*lat, *lon);
+    if let Some((lat, lon)) = s.pin {
+        let (x, y) = v.to_screen(lat, lon);
         text.taken.push((x - 12.0, y - 12.0, x + 12.0, y + 12.0));
     }
     text.taken.push((px - 8.0, py - 8.0, px + 8.0, py + 8.0));
@@ -627,10 +621,6 @@ pub fn over(cr: &Context, s: &Scene) -> Result<(Vec<Area>, Option<Area>), cairo:
         text.draw(px + 11.0, y, lw, lh, p.ink, p.halo)?;
         y += lh;
     }
-    let pin_label = match &s.pin {
-        Some((lat, lon, lines)) => Some(pin_reading(&mut text, s, v.to_screen(*lat, *lon), lines, p)?),
-        None => None,
-    };
     towns(&mut text, v, s.place.0, p)?;
 
     // Place marker: a ringed dot that holds up on any colour
@@ -639,8 +629,8 @@ pub fn over(cr: &Context, s: &Scene) -> Result<(Vec<Area>, Option<Area>), cairo:
         rgb(cr, c);
         cr.fill()?;
     }
-    if let Some((lat, lon, _)) = &s.pin {
-        let (x, y) = v.to_screen(*lat, *lon);
+    if let Some((lat, lon)) = s.pin {
+        let (x, y) = v.to_screen(lat, lon);
         for (width, c) in [(4.5, p.halo), (2.0, p.ink)] {
             rgb(cr, c);
             cr.set_line_width(width);
@@ -653,85 +643,7 @@ pub fn over(cr: &Context, s: &Scene) -> Result<(Vec<Area>, Option<Area>), cairo:
             cr.stroke()?;
         }
     }
-    Ok((text.drawn, pin_label))
-}
-
-/// The pin's readings on a small plate beside it, on whichever side has the most room.
-fn pin_reading(
-    t: &mut Text,
-    s: &Scene,
-    (x, y): (f64, f64),
-    lines: &[String],
-    p: &Palette,
-) -> Result<Area, cairo::Error> {
-    const GAP: f64 = 16.0;
-    let (mut w, mut h) = (0.0f64, 0.0);
-    for l in lines {
-        let (lw, lh) = t.measure(l, 14.0, pango::Weight::Bold);
-        w = w.max(lw);
-        h += lh;
-    }
-    let (w, h) = (w + 20.0, h + 12.0);
-    let (lo, right, bottom) = (
-        s.margin + 6.0,
-        s.view.w - s.margin - 6.0,
-        s.view.h - s.margin - 6.0,
-    );
-    // A pin off the map keeps its plate beside it, out of sight, rather than at the edge
-    let visible = x > lo && x < right && y > lo && y < bottom;
-    let fit = |v: f64, size: f64, end: f64| {
-        if visible {
-            v.clamp(lo, (end - size).max(lo))
-        } else {
-            v
-        }
-    };
-    let (mx, my) = (fit(x - w / 2.0, w, right), fit(y - h / 2.0, h, bottom));
-    let hidden = |&(l, top): &(f64, f64)| {
-        let outside = l < lo || top < lo || l + w > right || top + h > bottom;
-        let over: f64 = t
-            .taken
-            .iter()
-            .map(|b| {
-                let dx = (l + w).min(b.2) - l.max(b.0);
-                let dy = (top + h).min(b.3) - top.max(b.1);
-                dx.max(0.0) * dy.max(0.0)
-            })
-            .sum();
-        over + if outside { 1e6 } else { 0.0 }
-    };
-    let (left, top) = [(x + GAP, my), (x - GAP - w, my), (mx, y + GAP), (mx, y - GAP - h)]
-        .into_iter()
-        .min_by(|a, b| hidden(a).total_cmp(&hidden(b)))
-        .unwrap_or((mx, my));
-
-    let cr = t.cr;
-    let r = 10.0;
-    cr.new_sub_path();
-    for (cx, cy, from) in [
-        (left + w - r, top + r, -TAU / 4.0),
-        (left + w - r, top + h - r, 0.0),
-        (left + r, top + h - r, TAU / 4.0),
-        (left + r, top + r, TAU / 2.0),
-    ] {
-        cr.arc(cx, cy, r, from, from + TAU / 4.0);
-    }
-    cr.close_path();
-    rgba(cr, p.halo, 0.92);
-    cr.fill_preserve()?;
-    rgba(cr, p.ink, 0.35);
-    cr.set_line_width(1.0);
-    cr.stroke()?;
-    let mut line_y = top + 6.0;
-    for l in lines {
-        let (lw, lh) = t.measure(l, 14.0, pango::Weight::Bold);
-        t.draw(left + 10.0, line_y, lw, lh, p.ink, p.halo)?;
-        line_y += lh;
-    }
-    let area = (left, top, left + w, top + h);
-    t.taken.push(area);
-    t.drawn.push(area);
-    Ok(area)
+    Ok(text.drawn)
 }
 
 fn trace(cr: &Context, v: &Viewport, shape: &Shape) {
@@ -901,7 +813,41 @@ fn towns(t: &mut Text, v: &Viewport, place: &str, p: &Palette) -> Result<(), cai
     Ok(())
 }
 
-/// Colour key under the map, with numbers where the scale is a measurement.
+/// What a color shows at one point, in the units its key is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Echo(PrecipKind, f64),
+    CloudTop(f64),
+    Smoke(SmokeDensity),
+    Temp(f64),
+    Speed(f64),
+}
+
+impl Mark {
+    /// Its color on the key.
+    pub fn color(self, dark: bool) -> Rgb {
+        let over = |c: Rgb, a: f64| {
+            let l = palette(dark).land;
+            let mix = |a0: f64, b: f64| a0 + (b - a0) * a;
+            (mix(l.0, c.0), mix(l.1, c.1), mix(l.2, c.2))
+        };
+        match self {
+            Self::Echo(kind, dbz) => precip_color(kind, dbz, dark),
+            Self::CloudTop(c) => {
+                let c = cloud_rgba(c, dark);
+                over((c.0, c.1, c.2), c.3)
+            }
+            Self::Smoke(d) => smoke_color(d, dark),
+            Self::Temp(c) => temp_color(c),
+            Self::Speed(kmh) => speed_color(kmh).0,
+        }
+    }
+}
+
+/// Where the key's bars start, leaving room for the pointer above them.
+const KEY_TOP: f64 = 8.0;
+
+/// Colour key under the map, with numbers where the scale is a measurement, and a pointer at `mark`.
 pub fn legend(
     cr: &Context,
     w: f64,
@@ -909,8 +855,19 @@ pub fn legend(
     forecast: bool,
     units: Units,
     dark: bool,
+    mark: Option<Mark>,
 ) -> Result<(), cairo::Error> {
     let p = palette(dark);
+    cr.translate(0.0, KEY_TOP);
+    let point = |x: f64| {
+        let x = x.clamp(4.0, (w - 4.0).max(4.0));
+        cr.move_to(x - 5.0, -KEY_TOP);
+        cr.line_to(x + 5.0, -KEY_TOP);
+        cr.line_to(x, -1.0);
+        cr.close_path();
+        rgb(cr, p.ink);
+        cr.fill()
+    };
     let layout = pangocairo::functions::create_layout(cr);
     let mut font = pango::FontDescription::from_string("Adwaita Sans, sans-serif");
     font.set_absolute_size(12.0 * f64::from(pango::SCALE));
@@ -959,6 +916,12 @@ pub fn legend(
                     cr.fill()?;
                 }
                 put(name, x0, 0.0, 12.0);
+                if let Some(Mark::Echo(k, dbz)) = mark
+                    && map_kind(k) == kind
+                {
+                    let share = (dbz - RADAR_MIN_DBZ) / (65.0 - RADAR_MIN_DBZ);
+                    point(x0 + share.clamp(0.0, 1.0) * bw)?;
+                }
             }
         }
         Fill::Clouds => {
@@ -970,13 +933,16 @@ pub fn legend(
                 put(&label, (c - lo) / (hi - lo) * w, 0.5, 12.0);
             }
             put("High", w, 1.0, 12.0);
+            if let Some(Mark::CloudTop(c)) = mark {
+                point((c - lo) / (hi - lo) * w)?;
+            }
         }
         Fill::Smoke => {
             let mut x = 0.0;
             for (d, from) in SmokeDensity::ALL.into_iter().zip(PARTICLES) {
                 let c = smoke_color(d, dark);
                 rgb(cr, p.land);
-                cr.rectangle(x, 6.0, 26.0, 14.0);
+                cr.rectangle(x, 2.0, 26.0, 14.0);
                 cr.fill_preserve()?;
                 rgba(cr, c, 0.5);
                 cr.fill_preserve()?;
@@ -988,7 +954,10 @@ pub fn legend(
                 } else {
                     d.label().to_string()
                 };
-                x += 32.0 + put(&label, x + 32.0, 0.0, 5.0) + 14.0;
+                if mark == Some(Mark::Smoke(d)) {
+                    point(x + 13.0)?;
+                }
+                x += 32.0 + put(&label, x + 32.0, 0.0, 1.0) + 14.0;
             }
         }
         Fill::Temp => {
@@ -1001,6 +970,9 @@ pub fn legend(
                 let label = format!("{:.0}{}", units.temp(c), units.temp_unit());
                 let at = (c - lo) / (hi - lo);
                 put(&label, at * w, at, 12.0);
+            }
+            if let Some(Mark::Temp(c)) = mark {
+                point((c - lo) / (hi - lo) * w)?;
             }
         }
         Fill::Speed => {
@@ -1018,6 +990,9 @@ pub fn legend(
                     format!("{n:.0}")
                 };
                 put(&label, f * w, f, 12.0);
+            }
+            if let Some(Mark::Speed(v)) = mark {
+                point(v / hi * w)?;
             }
         }
     }

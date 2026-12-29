@@ -138,30 +138,106 @@ pub enum BandWidth {
     Wide80,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum Span {
-    #[default]
-    Hours12,
-    Days2,
-    Days10,
+/// The stretch of forecast on the graph, in hours from the start of the current one. Fractions only occur
+/// while fingers are moving it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reach {
+    pub start: f64,
+    pub hours: f64,
 }
 
-impl Span {
-    /// Number of hourly intervals (slice uses `hours() + 1` points so 12 h spans 12 full hours).
-    pub fn hours(self) -> usize {
-        match self {
-            Self::Hours12 => 12,
-            Self::Days2 => 48,
-            Self::Days10 => 240,
+impl Reach {
+    /// The lengths on offer: every 6 hours to 2 days, every 12 to 4 days, then whole days.
+    pub const LENGTHS: [u32; 18] = [
+        6, 12, 18, 24, 30, 36, 42, 48, 60, 72, 84, 96, 120, 144, 168, 192, 216, 240,
+    ];
+    const SHORTEST: f64 = 6.0;
+    const LONGEST: f64 = 240.0;
+
+    pub fn from_now(hours: u32) -> Self {
+        Self {
+            start: 0.0,
+            hours: f64::from(hours),
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Hours12 => "12h",
-            Self::Days2 => "2d",
-            Self::Days10 => "10d",
+    /// The offered length closest to `hours`, by proportion.
+    pub fn nearest(hours: f64) -> u32 {
+        let off = |h: u32| (f64::from(h) / hours.max(0.1)).ln().abs();
+        Self::LENGTHS
+            .into_iter()
+            .min_by(|a, b| off(*a).total_cmp(&off(*b)))
+            .unwrap_or(48)
+    }
+
+    /// Fingers `scale` times further apart than at the start, around a point `at` of the way along. A graph
+    /// that starts now keeps doing so.
+    pub fn pinched(self, scale: f64, at: f64) -> Self {
+        let hours = (self.hours / scale.max(0.01)).clamp(Self::SHORTEST, Self::LONGEST);
+        let start = if self.start < 0.01 {
+            0.0
+        } else {
+            self.start + at * (self.hours - hours)
+        };
+        Self { start, hours }.within()
+    }
+
+    /// Moved by a share of its own length. Positive is later.
+    pub fn moved(self, share: f64) -> Self {
+        Self {
+            start: self.start + share * self.hours,
+            ..self
         }
+        .within()
+    }
+
+    /// Whole hours and an offered length, and back at now when that close to it.
+    pub fn settled(self) -> Self {
+        let hours = f64::from(Self::nearest(self.hours));
+        let start = if self.start < hours * 0.06 {
+            0.0
+        } else {
+            self.start.round()
+        };
+        Self { start, hours }.within()
+    }
+
+    /// Moved just enough to show the hour `at` hours from now.
+    pub fn showing(self, at: f64) -> Self {
+        let start = if at < self.start {
+            at
+        } else if at > self.start + self.hours {
+            at - self.hours
+        } else {
+            self.start
+        };
+        Self { start, ..self }.within()
+    }
+
+    fn within(self) -> Self {
+        Self {
+            start: self.start.clamp(0.0, Self::LONGEST - self.hours),
+            ..self
+        }
+    }
+}
+
+/// `12h` or `2d`.
+pub fn length_short(hours: u32) -> String {
+    match hours {
+        h if h.is_multiple_of(24) => format!("{}d", h / 24),
+        h if h > 48 => format!("{}.5d", h / 24),
+        h => format!("{h}h"),
+    }
+}
+
+/// `12 hours` or `2 days`.
+pub fn length_words(hours: u32) -> String {
+    match hours {
+        24 => "1 day".into(),
+        h if h.is_multiple_of(24) => format!("{} days", h / 24),
+        h if h > 48 => format!("{}.5 days", h / 24),
+        h => format!("{h} hours"),
     }
 }
 
@@ -178,17 +254,17 @@ pub enum Lane {
 impl Lane {
     pub const ALL: [Lane; 5] = [Lane::Precip, Lane::Wind, Lane::Aqi, Lane::Uv, Lane::Pressure];
 
-    pub fn title(self, units: Units) -> String {
+    pub fn name(self) -> &'static str {
         match self {
-            Self::Precip => format!("Precip {}", units.precip_unit()),
-            Self::Wind => format!("Wind {}", units.wind_unit()),
-            Self::Aqi => "AQI".into(),
-            Self::Uv => "UV".into(),
-            Self::Pressure => "hPa".into(),
+            Self::Precip => "Precip",
+            Self::Wind => "Wind",
+            Self::Aqi => "AQI",
+            Self::Uv => "UV",
+            Self::Pressure => "hPa",
         }
     }
 
-    pub fn short_title(self, units: Units) -> &'static str {
+    pub fn unit(self, units: Units) -> &'static str {
         match self {
             Self::Precip => {
                 if units.metric {
@@ -198,8 +274,7 @@ impl Lane {
                 }
             }
             Self::Wind => units.wind_unit(),
-            Self::Aqi => "AQI",
-            Self::Uv => "UV",
+            Self::Aqi | Self::Uv => "",
             Self::Pressure => "hPa",
         }
     }
@@ -364,10 +439,13 @@ impl Alert {
         if ts < self.onset {
             return false;
         }
-        match self.ends {
-            Some(e) => ts <= e,
-            None => ts <= self.message_expires.max(self.onset + 12 * 3600),
-        }
+        ts <= self.shown_until()
+    }
+
+    /// When to stop marking the hazard. Without an end time, that is a guess.
+    pub fn shown_until(&self) -> i64 {
+        self.ends
+            .unwrap_or(self.message_expires.max(self.onset + 12 * 3600))
     }
 }
 
@@ -415,18 +493,40 @@ impl WeatherBundle {
         self.hours.last().is_none_or(|last| last.ts + 3600 < now_ts)
     }
 
-    /// Starts at the hour containing `now_ts`, because each slot's precipitation covers that whole hour.
-    pub fn slice_for_span(&self, now_ts: i64, span: Span) -> &[HourSlot] {
-        if self.hours.is_empty() {
-            return &[];
-        }
-        let start = self
-            .hours
+    /// Where the hour containing `now_ts` is. The graph starts there, because each slot's precipitation covers
+    /// that whole hour.
+    fn hour_index(&self, now_ts: i64) -> usize {
+        self.hours
             .iter()
             .position(|h| h.ts + 3600 > now_ts)
-            .unwrap_or(self.hours.len().saturating_sub(1));
-        let end = (start + span.hours() + 1).min(self.hours.len());
-        &self.hours[start..end]
+            .unwrap_or(self.hours.len().saturating_sub(1))
+    }
+
+    /// The current hour and the `hours` after it, as far as the forecast goes.
+    pub fn next_hours(&self, now_ts: i64, hours: usize) -> &[HourSlot] {
+        let start = self.hour_index(now_ts);
+        let end = (start + hours + 1).min(self.hours.len());
+        self.hours.get(start..end).unwrap_or(&[])
+    }
+
+    /// The hours that a stretch of the graph touches, and the stretch, cut to what the forecast has.
+    pub fn hours_in(&self, now_ts: i64, reach: Reach) -> (&[HourSlot], Reach) {
+        let all = self.next_hours(now_ts, usize::MAX / 2);
+        let last = all.len().saturating_sub(1) as f64;
+        let hours = reach.hours.min(last);
+        let start = reach.start.clamp(0.0, last - hours);
+        let (from, to) = (start.floor() as usize, (start + hours).ceil() as usize);
+        (
+            all.get(from..=to.min(all.len().saturating_sub(1))).unwrap_or(&[]),
+            Reach { start, hours },
+        )
+    }
+
+    /// The hour starting at `ts`, unless it is over.
+    pub fn hour_at(&self, ts: i64, now_ts: i64) -> Option<&HourSlot> {
+        self.next_hours(now_ts, usize::MAX / 2)
+            .iter()
+            .find(|h| h.ts == ts)
     }
 
     /// Forecast temperature and band at `now_ts`, between the hours on either side of it.
@@ -484,11 +584,11 @@ impl WeatherBundle {
             .collect()
     }
 
-    pub fn next_change_summary(&self, now_ts: i64, units: Units) -> String {
+    pub fn next_change_summary(&self, now_ts: i64) -> String {
         if self.is_expired(now_ts) {
-            return "Forecast expired — reconnect to refresh".into();
+            return "Forecast expired".into();
         }
-        let slice = self.slice_for_span(now_ts, Span::Days2);
+        let slice = self.next_hours(now_ts, 48);
         if slice.is_empty() {
             return "No forecast loaded".into();
         }
@@ -501,14 +601,14 @@ impl WeatherBundle {
             if now_wet {
                 return match slice.iter().skip(1).find(|h| h.may_be_dry()) {
                     Some(h) if h.precip_known => {
-                        format!("{kind} easing around {}", format_clock(h.ts, self.utc_offset_sec))
+                        format!("{kind} easing by {}", format_clock(h.ts, self.utc_offset_sec))
                     }
-                    Some(_) => format!("{kind} now, later hours not reported"),
-                    None => format!("{kind} continuing through today"),
+                    Some(_) => format!("{kind} now"),
+                    None => format!("{kind} for hours"),
                 };
             } else if let Some(first) = m15.iter().find(|s| s.precip_mm >= 0.08) {
                 let mins = ((first.ts - now_ts).max(5) / 60).max(5);
-                return format!("{kind} starting in about {mins} min");
+                return format!("{kind} in {mins} min");
             }
         }
 
@@ -516,7 +616,7 @@ impl WeatherBundle {
         if let Some(aqi) = slice[0].aqi_us
             && aqi >= 100
         {
-            return format!("Poor air, AQI {aqi} ({})", aqi_category(aqi));
+            return format!("Poor air, AQI {aqi}");
         }
 
         // 3. Hourly precipitation in next 24h (honoring Freezing / Snow / Rain)
@@ -525,13 +625,10 @@ impl WeatherBundle {
             let kind = slice[0].precip_kind.noun();
             return match slice.iter().skip(1).take(24).find(|h| h.may_be_dry()) {
                 Some(h) if h.precip_known => {
-                    format!(
-                        "{kind} tapering around {}",
-                        format_clock(h.ts, self.utc_offset_sec)
-                    )
+                    format!("{kind} until {}", format_clock(h.ts, self.utc_offset_sec))
                 }
-                Some(_) => format!("{kind} now, later hours not reported"),
-                None => format!("Steady {} for the next day", kind.to_lowercase()),
+                Some(_) => format!("{kind} now"),
+                None => format!("{kind} all day"),
             };
         } else if let Some(wet) = slice
             .iter()
@@ -542,9 +639,9 @@ impl WeatherBundle {
             let kind = wet.precip_kind.noun();
             let time = format_clock(wet.ts, self.utc_offset_sec);
             if wet.precip_mm < 0.15 {
-                return format!("Chance of {} around {time}", kind.to_lowercase());
+                return format!("Maybe {} at {time}", kind.to_lowercase());
             }
-            return format!("{kind} from about {time}");
+            return format!("{kind} from {time}");
         }
 
         // 4. Freezing crossing or next dry stretch
@@ -553,15 +650,12 @@ impl WeatherBundle {
             .take(18)
             .find(|w| w[0].temp_c > 0.0 && w[1].temp_c <= 0.0);
         if let Some(w) = freezing_cross {
-            return format!(
-                "Drops below freezing around {}",
-                format_clock(w[1].ts, self.utc_offset_sec)
-            );
+            return format!("Freezing by {}", format_clock(w[1].ts, self.utc_offset_sec));
         }
 
         // An hour without a report ends the search, since it may not be dry
         if let Some(wet_later) = self
-            .slice_for_span(now_ts, Span::Days10)
+            .next_hours(now_ts, 240)
             .iter()
             .find(|h| h.precip_mm >= 0.3 || !h.precip_known)
             .filter(|h| h.precip_known)
@@ -577,22 +671,7 @@ impl WeatherBundle {
         if slice.iter().take(24).any(|h| !h.precip_known) {
             return "Precipitation not reported".into();
         }
-        let hi = slice
-            .iter()
-            .take(24)
-            .map(|h| h.temp_c)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let lo = slice
-            .iter()
-            .take(24)
-            .map(|h| h.temp_c)
-            .fold(f64::INFINITY, f64::min);
-        format!(
-            "Dry next 24 h, {:.0}° to {:.0}{}",
-            units.temp(lo),
-            units.temp(hi),
-            units.temp_unit()
-        )
+        "Dry for a day".into()
     }
 }
 
@@ -679,7 +758,7 @@ pub fn wmo_word(code: u8, kind: PrecipKind) -> &'static str {
     match code {
         0 => "Clear",
         1 => "Fair",
-        2 => "Partly",
+        2 => "Partly cloudy",
         3 => "Overcast",
         45 | 48 => "Fog",
         51 | 53 | 55 => "Drizzle",
@@ -693,11 +772,11 @@ pub fn wmo_word(code: u8, kind: PrecipKind) -> &'static str {
         75 => "Heavy snow",
         77 => "Snow grains",
         80..=82 => match kind {
-            PrecipKind::Snow => "Snow shwr",
+            PrecipKind::Snow => "Snow showers",
             PrecipKind::Freezing => "Freezing",
             _ => "Showers",
         },
-        85 | 86 => "Snow shwr",
+        85 | 86 => "Snow showers",
         95 => "Storm",
         96 | 99 => "Severe",
         _ => match kind {
@@ -741,13 +820,78 @@ mod tests {
     fn current_hour_lasts_the_whole_hour() {
         let b = crate::sample::spokane_snow();
         let h0 = b.hours[0].ts;
-        let first = |now| b.slice_for_span(now, Span::Hours12)[0].ts;
+        let first = |now| b.next_hours(now, 12)[0].ts;
         assert_eq!(first(h0 + 31 * 60), h0);
         assert_eq!(first(h0 + 3599), h0);
         assert_eq!(first(h0 + 3600), b.hours[1].ts);
         // Temperature still moves within the hour
         let (t, lo, hi) = b.temp_at(h0 + 1800, BandWidth::Wide80).unwrap();
         assert!((t - (b.hours[0].temp_c + b.hours[1].temp_c) / 2.0).abs() < 1e-9 && lo <= t && t <= hi);
+    }
+
+    #[test]
+    fn the_graph_pinches_and_scrolls() {
+        let day = Reach::from_now(48);
+        // Pinching a graph that starts now changes only how far it goes
+        assert_eq!(day.pinched(2.0, 0.7), Reach::from_now(24));
+        assert_eq!(day.pinched(0.01, 0.5).hours, 240.0);
+        assert_eq!(day.pinched(50.0, 0.5).hours, 6.0);
+        // Elsewhere, what is between the fingers stays there
+        let later = day.moved(1.0);
+        assert_eq!((later.start, later.hours), (48.0, 48.0));
+        let close = later.pinched(2.0, 0.5);
+        assert_eq!((close.start, close.hours), (60.0, 24.0));
+        assert_eq!(day.moved(-1.0), day);
+        assert_eq!(day.moved(9.0).start, 192.0);
+        // Letting go tidies up
+        let rough = Reach {
+            start: 1.4,
+            hours: 46.0,
+        };
+        assert_eq!(rough.settled(), day);
+        assert_eq!(
+            Reach {
+                start: 60.3,
+                hours: 25.0
+            }
+            .settled(),
+            Reach {
+                start: 60.0,
+                hours: 24.0
+            }
+        );
+        assert_eq!(day.showing(50.0).start, 2.0);
+        assert_eq!(later.showing(47.0).start, 47.0);
+        assert_eq!(
+            [12, 30, 48, 60, 240].map(length_short),
+            ["12h", "30h", "2d", "2.5d", "10d"]
+        );
+    }
+
+    #[test]
+    fn the_graph_stops_where_the_forecast_does() {
+        let mut b = crate::sample::spokane_snow();
+        let now = b.hours[0].ts + 600;
+        let (slots, shown) = b.hours_in(
+            now,
+            Reach {
+                start: 10.5,
+                hours: 12.0,
+            },
+        );
+        assert_eq!((slots.len(), slots[0].ts), (14, b.hours[10].ts));
+        assert_eq!(shown.hours, 12.0);
+        b.hours.truncate(9);
+        let (slots, shown) = b.hours_in(
+            now,
+            Reach {
+                start: 3.0,
+                hours: 48.0,
+            },
+        );
+        assert_eq!((slots.len(), shown.start, shown.hours), (9, 0.0, 8.0));
+        b.hours.clear();
+        assert!(b.hours_in(now, Reach::from_now(12)).0.is_empty());
     }
 
     #[test]
@@ -840,12 +984,12 @@ mod tests {
         for h in &mut b.hours {
             (h.precip_mm, h.precip_known) = (1.0, true);
         }
-        let says = |b: &WeatherBundle| b.next_change_summary(now, Units::default());
-        assert!(says(&b).starts_with("Steady"), "{}", says(&b));
+        let says = |b: &WeatherBundle| b.next_change_summary(now);
+        assert!(says(&b).ends_with("all day"), "{}", says(&b));
         (b.hours[3].precip_mm, b.hours[3].precip_known) = (0.0, false);
-        assert!(says(&b).ends_with("later hours not reported"), "{}", says(&b));
+        assert!(says(&b).ends_with(" now"), "{}", says(&b));
         b.hours[3].precip_known = true;
-        assert!(says(&b).contains("tapering"), "{}", says(&b));
+        assert!(says(&b).contains("until"), "{}", says(&b));
     }
 
     #[test]

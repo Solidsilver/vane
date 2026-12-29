@@ -203,43 +203,16 @@ pub fn honest_time_label(ts: i64, now_ts: i64, utc_offset_sec: i32, is_now: bool
     }
 }
 
-pub fn format_alert_window(onset: i64, ends: Option<i64>, utc_offset_sec: i32) -> String {
-    let start_day = local_day_index(onset, utc_offset_sec);
-    match ends {
-        None => format!(
-            "From {} until further notice",
-            format_day_clock(onset, utc_offset_sec)
-        ),
-        Some(end_ts) => {
-            let end_day = local_day_index(end_ts, utc_offset_sec);
-            if start_day == end_day {
-                format!(
-                    "{}, {} to {}",
-                    format_day_short(onset, utc_offset_sec),
-                    format_clock(onset, utc_offset_sec),
-                    format_clock(end_ts, utc_offset_sec)
-                )
-            } else {
-                format!(
-                    "{} to {}",
-                    format_day_clock(onset, utc_offset_sec),
-                    format_day_clock(end_ts, utc_offset_sec)
-                )
-            }
-        }
-    }
-}
-
 pub fn format_age(fetched_at: i64, now_ts: i64) -> String {
     let diff = (now_ts - fetched_at).max(0);
     if diff < 90 {
         "just now".into()
     } else if diff < 3600 {
-        format!("{}m ago", diff / 60)
+        format!("{} min ago", diff / 60)
     } else if diff < 86_400 {
-        format!("{}h ago", diff / 3600)
+        format!("{} h ago", diff / 3600)
     } else {
-        format!("{}d ago", diff / 86_400)
+        format!("{} d ago", diff / 86_400)
     }
 }
 

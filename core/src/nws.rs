@@ -314,13 +314,15 @@ pub fn reflow_nws_text(raw: &str) -> String {
             if !cur.is_empty() {
                 paragraphs.push(std::mem::take(&mut cur));
             }
-        } else if t.starts_with('*') || t.starts_with('-') {
+        } else if t.starts_with(['*', '-']) || crate::alert_text::is_period(t) {
             if !cur.is_empty() {
                 paragraphs.push(std::mem::take(&mut cur));
             }
             cur.push_str(t);
         } else {
-            if !cur.is_empty() {
+            // "low-" at the end of a line goes on as "low-lying"
+            let hyphen = cur.ends_with('-') && cur[..cur.len() - 1].ends_with(char::is_alphabetic);
+            if !cur.is_empty() && !hyphen {
                 cur.push(' ');
             }
             cur.push_str(t);

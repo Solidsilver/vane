@@ -80,7 +80,7 @@ pub fn alerts(bounds: Bounds, now: i64) -> MapAlerts {
             "geometry": {"type": "Polygon", "coordinates": [ring]},
             "properties": {"id": id, "status": "Actual", "event": event, "severity": "Severe",
                 "headline": format!("{event} until 22:00 PST"),
-                "description": "West winds 35 to 45 mph with gusts to 60 mph expected.",
+                "description": "* WHAT...West winds 35 to 45 mph with gusts to 60 mph expected.\n\n* WHERE...Moses Lake Area and Upper Columbia Basin.\n\n* IMPACTS...Damaging winds could blow down trees and power lines. Travel could be difficult.",
                 "instruction": "Secure loose objects and expect power outages.",
                 "onset": "2026-12-26T12:00:00-08:00", "ends": "2026-12-27T22:00:00-08:00",
                 "expires": "2026-12-27T22:00:00-08:00", "areaDesc": "Eastern Washington"}

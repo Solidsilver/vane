@@ -208,8 +208,8 @@ pub fn spokane_snow() -> WeatherBundle {
             Alert {
                 id: "urn:oid:spokane.winter.1".into(),
                 event: "Winter Weather Advisory".into(),
-                headline: "Winter Weather Advisory until 22:00 PST".into(),
-                description: "Snow expected. Total snow accumulations of 2 to 4 inches across Spokane Valley and the West Plains. Winds gusting as high as 30 mph.".into(),
+                headline: "Winter Weather Advisory issued December 26 at 5:12AM PST until December 26 at 10:00PM PST by NWS Spokane WA".into(),
+                description: "* WHAT...Snow expected. Total snow accumulations of 2 to 4 inches. Winds gusting as high as 30 mph.\n\n* WHERE...Spokane Valley and the West Plains.\n\n* WHEN...From 3 PM this afternoon to 10 PM PST this evening.\n\n* IMPACTS...Plan on slippery road conditions. The hazardous conditions could impact the evening commute.".into(),
                 instruction: Some("Slow down and use caution while traveling. Expect slick bridges and reduced visibility after sunset.".into()),
                 severity: AlertSeverity::Moderate,
                 onset: base_hour + 3600,

@@ -28,17 +28,20 @@ window.paper dialog {
 
 /* Header */
 .weather-header {
-  padding: 8px 14px 4px 14px;
+  padding: 6px 14px 8px 14px;
 }
 .hero-temp {
   font-family: "Sofia Sans Extra Condensed", "Adwaita Sans", sans-serif;
   font-size: 74px;
   font-weight: 500;
   line-height: 0.88;
-  letter-spacing: -0.02em;
+  /* Equal-width digits carry side space that shows at this size */
+  letter-spacing: -4px;
+  font-variant-numeric: tabular-nums;
 }
 .hero-temp.range {
   font-size: 52px;
+  letter-spacing: -2.5px;
 }
 .time-label {
   font-size: 13px;
@@ -50,6 +53,12 @@ window.paper dialog {
   font-size: 15px;
   font-weight: 600;
 }
+.weather-header .summary-label {
+  font-size: 17px;
+  font-weight: 700;
+}
+/* Placeholder text only holds space open */
+.unseen { opacity: 0; }
 .meta-label {
   font-size: 12.5px;
   opacity: 0.78;
@@ -70,13 +79,20 @@ button.now-pill {
 
 button.alert-pill {
   min-height: 44px;
-  padding: 6px 12px;
-  border-radius: 10px;
-  font-size: 12.5px;
+  padding: 0 12px;
+  border-radius: 12px;
+  font-size: 13.5px;
   font-weight: 600;
-  border-left: 3px solid #e67e22;
 }
-.alert-more { font-weight: 700; }
+.alert-more {
+  min-width: 12px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.black .alert-more { background: #f8be82; color: #2b1a0c; }
+.paper .alert-more { background: #7e3700; color: #fae5d0; }
 .black button.alert-pill { background: #2b1a0c; color: #f8be82; }
 .paper button.alert-pill { background: #fae5d0; color: #7e3700; }
 
@@ -94,23 +110,31 @@ button.touch-icon {
 .black .offline-bar { background: #222226; color: #d6d5cf; }
 .paper .offline-bar { background: #d6e0e8; color: #1d2c3a; }
 
-/* 5-lane reading switcher using real ToggleButtons (#26) */
+/* The readings: tabs hanging from the graph, one of which fills its right-hand column */
 .readings-bar {
-  margin: 4px 14px 6px 14px;
-  border-radius: 12px;
-  padding: 3px;
+  margin: 0 8px 4px 8px;
 }
-.black .readings-bar { background: #141417; }
-.paper .readings-bar { background: #d6e0e8; }
-
 button.reading-btn {
-  min-height: 46px;
-  padding: 4px 3px;
-  border-radius: 9px;
+  min-height: 50px;
+  padding: 0 2px;
+  background: transparent;
+  box-shadow: none;
 }
+.black button.reading-btn { border-top: 2px solid #34343a; }
+.paper button.reading-btn { border-top: 2px solid #b4c3cf; }
+/* A short line between tabs that are not lit, so they read as a row of choices */
+.black button.reading-btn { background: linear-gradient(#3c3c44, #3c3c44) 0 50% / 1px 24px no-repeat, #0f0f12; }
+.paper button.reading-btn { background: linear-gradient(#aebdc9, #aebdc9) 0 50% / 1px 24px no-repeat, #e1e8ee; }
+.black button.reading-btn:first-child, .black button.reading-btn:checked + button.reading-btn { background: #0f0f12; }
+.paper button.reading-btn:first-child, .paper button.reading-btn:checked + button.reading-btn { background: #e1e8ee; }
+button.reading-btn { border-radius: 0; }
+button.reading-btn:first-child { border-bottom-left-radius: 12px; }
+button.reading-btn:last-child { border-bottom-right-radius: 12px; }
+.black button.reading-btn:checked { background: #17293a; color: #cfe8ff; border-top-color: #9bd0ec; }
+.paper button.reading-btn:checked { background: #ffffff; color: #0b4a7a; border-top-color: #1a6eb0; }
 .reading-title {
-  font-size: 10.5px;
-  opacity: 0.78;
+  font-size: 11px;
+  opacity: 0.8;
 }
 .reading-value {
   font-family: "Sofia Sans Extra Condensed", "Adwaita Sans", sans-serif;
@@ -123,61 +147,105 @@ button.reading-btn {
 .black .reading-value.aqi-warn { color: #f7a64f; }
 .paper .reading-value.aqi-warn { color: #9a3f00; }
 
-/* Conditional 90-min precip micro bar */
-.imminent-box {
-  margin: 0 14px 4px 14px;
-  padding: 6px 10px;
-  border-radius: 10px;
-}
-.black .imminent-box { background: #12151a; }
-.paper .imminent-box { background: #dce6ee; }
-
 /* Bottom dock */
 .dock {
   margin: 6px 8px 10px 8px;
 }
 button.place-btn {
   min-height: 50px;
-  padding: 0 9px;
-  border-radius: 14px;
+  padding: 0 4px 0 12px;
+  border-radius: 15px 0 0 15px;
 }
-.black button.place-btn { background: #1c1c20; }
-.paper button.place-btn { background: #d4dee7; }
+.dock-side {
+  min-height: 50px;
+  min-width: 52px;
+  padding: 0;
+  border-radius: 0 15px 15px 0;
+}
+button.range-btn, button.map-btn {
+  min-height: 50px;
+  border-radius: 15px;
+  font-size: 14px;
+  font-weight: 600;
+}
+button.range-btn { min-width: 100px; padding: 0 10px; }
+button.map-btn { min-width: 52px; padding: 0; }
+.black .dock button, .black .dock-side { background: #1c1c20; color: #f2f1ec; }
+.paper .dock button, .paper .dock-side { background: #d4dee7; color: #101c27; }
+.black .dock-side { border-left: 1px solid #34343a; }
+.paper .dock-side { border-left: 1px solid #b4c3cf; }
+.black .dock button.now { background: #f2f1ec; color: #101012; }
+.paper .dock button.now { background: #22384a; color: #ffffff; }
+.dock button.now { font-size: 14px; font-weight: 700; }
+.black .dock button.range-btn.open { background: #4a4a4f; }
+.paper .dock button.range-btn.open { background: #b4c3cf; }
 .place-name {
   font-size: 14px;
   font-weight: 600;
 }
 .place-sub {
   font-size: 11px;
-  opacity: 0.76;
+  opacity: 0.8;
   font-variant-numeric: tabular-nums;
 }
+.place-sub.busy { opacity: 1; }
+.black .place-sub.busy { color: #8fc7ff; }
+.paper .place-sub.busy { color: #0b5a96; }
 
-.dock toggle-group {
-  border-radius: 14px;
-  padding: 2px;
+/* Sheets that leave what they change in view */
+.sheet {
+  padding: 14px 14px 12px 14px;
+  border-radius: 20px 20px 0 0;
 }
-.dock toggle-group toggle {
-  min-height: 44px;
-  min-width: 44px;
-  padding: 0 2px;
-  border-radius: 10px;
-  font-size: 12px;
+.black .sheet { background: #000000; color: #f2f1ec; box-shadow: 0 -1px 0 #34343a; }
+.paper .sheet { background: #f4f7f9; color: #101c27; box-shadow: 0 -1px 0 #b4c3cf; }
+.sheet button.pick {
+  min-height: 46px;
+  min-width: 48px;
+  padding: 0 6px;
+  border-radius: 13px;
+  font-size: 14px;
   font-weight: 600;
 }
-.black .dock toggle-group { background: #1c1c20; }
-.paper .dock toggle-group { background: #d4dee7; }
-
-button.radar-btn {
-  min-width: 46px;
-  min-height: 50px;
-  padding: 0 8px;
-  border-radius: 14px;
-  font-size: 12.5px;
+.sheet button.mark {
+  min-height: 46px;
+  padding: 0 4px;
+  border-radius: 13px;
+  font-size: 13px;
   font-weight: 600;
 }
-.black button.radar-btn { background: #1c1c20; }
-.paper button.radar-btn { background: #d4dee7; }
+.black .sheet button { background: #1c1c20; color: #f2f1ec; }
+.paper .sheet button { background: #d9e3eb; color: #22323f; }
+/* Chosen looks the same everywhere: the lit tab under the graph */
+.black .sheet button.on, .black .sheet button.mark:checked, .black .sheet button.one:checked {
+  background: #17293a; color: #cfe8ff; box-shadow: inset 0 0 0 1.5px #9bd0ec;
+}
+.paper .sheet button.on, .paper .sheet button.mark:checked, .paper .sheet button.one:checked {
+  background: #ffffff; color: #0b4a7a; box-shadow: inset 0 0 0 1.5px #1a6eb0;
+}
+.sheet-title { font-size: 15px; font-weight: 700; }
+.sheet button.touch-icon.sheet-close {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  margin: 7px 0;
+  border-radius: 99px;
+}
+.black .sheet button.touch-icon.sheet-close { background: #26262b; }
+.paper .sheet button.touch-icon.sheet-close { background: #dfe7ed; }
+.sheet button.sheet-link {
+  min-height: 40px;
+  padding: 0 14px;
+  margin-top: 2px;
+  background: transparent;
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+  opacity: 0.75;
+}
+.black .sheet button.quiet { background: transparent; box-shadow: inset 0 0 0 1px #3a3a42; }
+.paper .sheet button.quiet { background: transparent; box-shadow: inset 0 0 0 1px #a9b8c4; }
+.sheet scale { min-height: 40px; padding: 0 6px; }
 
 /* Keep a keyboard focus indicator without outlining the strip during touch scrubbing. */
 .weather-strip:focus-visible {
@@ -189,31 +257,78 @@ button.radar-btn {
 .sheet-content {
   padding: 8px 14px 20px 14px;
 }
-.alert-card {
-  padding: 12px 14px;
-  border-radius: 12px;
-  border-left: 3px solid #e67e22;
-}
-.black .alert-card { background: #26262b; }
+.alert-card { border-radius: 14px; }
+.black .alert-card { background: #1c1c20; }
 .paper .alert-card { background: #ffffff; }
-
-/* Map */
-.map-menu { padding: 4px; }
-.map-heading { font-size: 13px; font-weight: 700; margin-top: 2px; }
-.map-menu button {
-  min-height: 44px;
-  padding: 0 4px;
-  border-radius: 12px;
-  font-size: 13.5px;
+.alert-head { padding: 11px 13px; }
+button.alert-head {
+  background: transparent;
+  box-shadow: none;
+  border-radius: 14px;
+  font-weight: normal;
+}
+/* The open card's heading, held at the top while its text scrolls under it */
+.alert-stuck { padding: 0 14px; }
+.black .alert-stuck { background: #000000; }
+.paper .alert-stuck { background: #f4f7f9; }
+.alert-stuck button.alert-head { border-radius: 0; }
+.black .alert-stuck button.alert-head { background: #26262b; }
+.paper .alert-stuck button.alert-head { background: #ffffff; box-shadow: 0 1px 0 #cfd9e1; }
+.alert-name { font-size: 16px; font-weight: 700; }
+.alert-when { font-size: 13px; opacity: 0.82; font-variant-numeric: tabular-nums; }
+.alert-body { padding: 3px 14px 14px 14px; }
+.alert-figure { padding: 6px 12px 4px 12px; border-radius: 11px; }
+.black .alert-figure { background: #2b2b31; }
+.paper .alert-figure { background: #e6edf3; }
+.alert-figure-name { font-size: 11.5px; font-weight: 600; opacity: 0.8; }
+.alert-figure-value {
+  font-family: "Sofia Sans Extra Condensed", "Adwaita Sans", sans-serif;
+  font-size: 27px;
+  font-weight: 600;
+  line-height: 1.05;
+}
+.alert-left { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.alert-what { font-size: 15.5px; }
+.alert-text { font-size: 14px; opacity: 0.92; }
+.alert-dot { font-size: 14px; opacity: 0.6; }
+.alert-part { font-size: 13px; font-weight: 700; }
+.alert-by { font-size: 12px; opacity: 0.72; }
+button.alert-more-text {
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 13px;
   font-weight: 600;
 }
-.black .map-popover contents { background: #141417; color: #f2f1ec; box-shadow: 0 0 0 1px #3a3a42, 0 3px 12px rgba(0,0,0,.6); }
-.paper .map-popover contents { background: #ebf0f4; color: #101c27; box-shadow: 0 0 0 1px #b4c3cf, 0 3px 12px rgba(16,28,39,.25); }
-.map-popover contents { border-radius: 18px; padding: 8px; }
-.black .map-menu button { background: transparent; color: #b4b6b6; box-shadow: inset 0 0 0 1px #3a3a42; }
-.black .map-menu button:checked { background: #48484b; color: #f2f1ec; box-shadow: none; }
-.paper .map-menu button { background: transparent; color: #44525e; box-shadow: inset 0 0 0 1px #a9b8c4; }
-.paper .map-menu button:checked { background: #22384a; color: #ffffff; box-shadow: none; }
+.black button.alert-more-text { background: #2b2b31; color: #f2f1ec; }
+.paper button.alert-more-text { background: #e6edf3; color: #22323f; }
+.grip { min-width: 36px; min-height: 4px; margin-top: 6px; border-radius: 99px; background: alpha(currentColor, 0.35); }
+
+/* Links stay readable at full strength */
+.credits .subtitle { opacity: 0.9; }
+.paper .credits .subtitle link { color: #0b5a96; }
+
+/* Map */
+.sheet.map-menu { padding: 4px 14px 6px 14px; }
+.map-heading { font-size: 14px; font-weight: 700; }
+.sheet button.tile {
+  min-height: 54px;
+  padding: 0;
+  border-radius: 13px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.sheet button.touch-icon { min-width: 44px; min-height: 44px; padding: 0; background: transparent; box-shadow: none; }
+.sheet.point-card { padding: 4px 14px 6px 14px; background: var(--window-bg-color); }
+.reading-fill { font-size: 15px; font-weight: 600; }
+.sheet button.point-alert {
+  min-height: 44px;
+  padding: 0 13px;
+  margin-bottom: 4px;
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
 button.touch-icon.map-close {
   min-width: 44px;
   min-height: 44px;
@@ -223,9 +338,7 @@ button.touch-icon.map-close {
   background: transparent;
   box-shadow: none;
 }
-/* The menu button wraps its real button, which takes the look. The menu itself is inside it too, so these name direct children only */
-.map-side menubutton { min-width: 0; min-height: 0; }
-.map-side > button, .map-side > menubutton > button, .map-side > box > button, .map-controls button {
+.map-side > button, .map-side > box > button, .map-controls button {
   min-width: 48px;
   min-height: 48px;
   padding: 0;
@@ -237,13 +350,16 @@ button.touch-icon.map-close {
 }
 .map-about { margin: 8px 14px 6px 14px; min-height: 28px; font-size: 13px; }
 /* Solid, because radar and cloud colours pass underneath */
-.black .map-side > button, .black .map-side > menubutton > button, .black .map-side > box > button, .black .map-card { background: #1c1c20; color: #f2f1ec; }
-.paper .map-side > button, .paper .map-side > menubutton > button, .paper .map-side > box > button, .paper .map-card { background: #ffffff; color: #101c27; }
-.paper .map-side > button, .paper .map-side > menubutton > button, .paper .map-side > box > button, .paper .map-card { box-shadow: 0 0 0 1px #b4c3cf; }
-.black .map-side > button, .black .map-side > menubutton > button, .black .map-side > box > button, .black .map-card { box-shadow: 0 0 0 1px #3a3a42; }
+.black .map-side > button, .black .black .map-side > box > button, .black .map-card { background: #1c1c20; color: #f2f1ec; }
+.paper .map-side > button, .paper .paper .map-side > box > button, .paper .map-card { background: #ffffff; color: #101c27; }
+.paper .map-side > button, .paper .paper .map-side > box > button, .paper .map-card { box-shadow: 0 0 0 1px #b4c3cf; }
+.black .map-side > button, .black .black .map-side > box > button, .black .map-card { box-shadow: 0 0 0 1px #3a3a42; }
 /* A shadow alone vanishes on the dark map, so the dark buttons are also a step lighter */
-.black .map-side > button, .black .map-side > menubutton > button, .black .map-side > box > button { background: #29292f; box-shadow: 0 0 0 1px #50505a, 0 2px 8px 1px rgba(0,0,0,.7); }
-.paper .map-side > button, .paper .map-side > menubutton > button, .paper .map-side > box > button { box-shadow: 0 0 0 1px #b4c3cf, 0 2px 8px rgba(16,28,39,.28); }
+.black .map-side > button, .black .black .map-side > box > button { background: #29292f; box-shadow: 0 0 0 1px #50505a, 0 2px 8px 1px rgba(0,0,0,.7); }
+.paper .map-side > button, .paper .paper .map-side > box > button { box-shadow: 0 0 0 1px #b4c3cf, 0 2px 8px rgba(16,28,39,.28); }
+
+.black .map-side > button.open { background: #4a4a4f; }
+.paper .map-side > button.open { background: #b4c3cf; }
 .map-card {
   padding: 5px 12px;
   border-radius: 14px;
@@ -268,12 +384,6 @@ button.map-retry {
 }
 .map-caption {
   font-size: 13.5px;
-}
-.credits { font-size: 12px; opacity: 0.8; }
-.map-credit {
-  margin-top: 4px;
-  font-size: 11px;
-  opacity: 0.8;
 }
 .radar-time-label {
   font-family: "Sofia Sans Extra Condensed", "Adwaita Sans", sans-serif;

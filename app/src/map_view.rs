@@ -4,9 +4,11 @@
 //! Ownership: the receive loop holds the only lasting `Rc<MapView>`. Closing the page closes the
 //! channels, which ends the loop and frees the view, its workers, and every texture. All signal
 //! handlers and timers hold weak references.
+use crate::glyph::Icon;
 use crate::map_canvas::MapCanvas;
-use crate::map_draw::{self as draw, Fill, Pixels, Scene};
+use crate::map_draw::{self as draw, Fill, Mark, Pixels, Scene};
 use crate::map_wind::{self, Flow, Look};
+use crate::range::{raise, swipe_down};
 use adw::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
 use std::cell::{Cell, RefCell};
@@ -33,6 +35,9 @@ const HOUR: i64 = 3600;
 const MODEL_REACH: f64 = 1.2;
 /// Streaks rest after this long without a touch, to save the battery.
 const REST: Duration = Duration::from_secs(180);
+
+/// Between the map's buttons and what is under them.
+const GAP: i32 = 10;
 
 /// The page's name in the window's stack.
 const PAGE: &str = "map";
@@ -193,8 +198,6 @@ type Masks = Vec<(PrecipKind, Option<gdk::MemoryTexture>)>;
 struct Overlay {
     under: gdk::MemoryTexture,
     over: gdk::MemoryTexture,
-    /// The reading beside the pin, in `over`'s own pixels.
-    pin_label: Option<(f64, f64, f64, f64)>,
     /// Where `over` has text, in its own pixels.
     labels: Vec<(f64, f64, f64, f64)>,
     view: Viewport,
@@ -221,10 +224,237 @@ struct Widgets {
     time: gtk::Label,
     legend: gtk::DrawingArea,
     about: gtk::Label,
-    credit: gtk::Label,
+    layers: gtk::Button,
+    /// Close the map: at the top in wide windows, else in reach of a thumb.
+    down: gtk::Button,
+    leave: gtk::Button,
+    put_away: gtk::Button,
+    sheet: gtk::Revealer,
+    bottom: gtk::Box,
+    card: Card,
     status: gtk::Box,
     status_text: gtk::Label,
     retry: gtk::Button,
+}
+
+/// The tapped point's readings, on a card that rises from the time slider.
+struct Card {
+    widget: gtk::Revealer,
+    swatch: gtk::DrawingArea,
+    color: Rc<Cell<Option<(f64, f64, f64)>>>,
+    fill: gtk::Label,
+    arrow: gtk::DrawingArea,
+    /// Where the wind comes from, in degrees.
+    from: Rc<Cell<f64>>,
+    wind: gtk::Label,
+    gusts: gtk::Label,
+    close: gtk::Button,
+    alert: gtk::Button,
+    alert_name: gtk::Label,
+    /// Colors the alert button like its outline on the map.
+    alert_css: gtk::CssProvider,
+}
+
+/// What is on show at a point.
+#[derive(Default)]
+struct PointReading {
+    fill: Option<String>,
+    mark: Option<Mark>,
+    wind: Option<WindReading>,
+    alerts: Vec<MapAlert>,
+}
+
+struct WindReading {
+    /// `SW 13 mph`, or why there is none.
+    words: String,
+    /// Speed alone, for beside an arrow, and where the wind comes from. `None` when calm or not loaded.
+    arrow: Option<(String, f64)>,
+    gusts: Option<String>,
+}
+
+impl WindReading {
+    fn line(&self) -> String {
+        match &self.gusts {
+            Some(g) => format!("{}, {g}", self.words),
+            None => self.words.clone(),
+        }
+    }
+}
+
+impl Card {
+    fn new() -> Self {
+        let color: Rc<Cell<Option<(f64, f64, f64)>>> = Rc::default();
+        let small = |size: i32| {
+            gtk::DrawingArea::builder()
+                .content_width(size)
+                .content_height(size)
+                .valign(gtk::Align::Center)
+                .accessible_role(gtk::AccessibleRole::Presentation)
+                .build()
+        };
+        let swatch = small(16);
+        let c = color.clone();
+        swatch.set_draw_func(move |_, cr, w, h| {
+            if let Some((r, g, b)) = c.get() {
+                cr.set_source_rgb(r, g, b);
+                rounded(cr, f64::from(w), f64::from(h), 5.0);
+                let _ = cr.fill();
+            }
+        });
+        let from = Rc::new(Cell::new(0.0f64));
+        let arrow = small(18);
+        let f = from.clone();
+        arrow.set_draw_func(move |area, cr, w, h| {
+            let ink = area.color();
+            cr.set_source_rgb(
+                f64::from(ink.red()),
+                f64::from(ink.green()),
+                f64::from(ink.blue()),
+            );
+            cr.translate(f64::from(w) / 2.0, f64::from(h) / 2.0);
+            // Drawn pointing down, the way a north wind blows
+            cr.rotate(f.get().to_radians());
+            for (x, y) in [(0.0, 8.0), (-6.0, -7.0), (0.0, -3.5), (6.0, -7.0)] {
+                cr.line_to(x, y);
+            }
+            cr.close_path();
+            let _ = cr.fill();
+        });
+        let fill = label(&["reading-fill"]);
+        fill.set_wrap(true);
+        fill.set_lines(2);
+        fill.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        fill.set_hexpand(true);
+        let wind = label(&["reading-fill"]);
+        let gusts = label(&["meta-label"]);
+        let close = icon_button("window-close-symbolic", "Close");
+        let row = gtk::Box::builder().spacing(8).build();
+        row.append(&swatch);
+        row.append(&fill);
+        row.append(&arrow);
+        row.append(&wind);
+        row.append(&gusts);
+        row.append(&close);
+        let alert_name = label(&[]);
+        alert_name.set_hexpand(true);
+        alert_name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let inside = gtk::Box::builder().spacing(10).build();
+        inside.append(&Icon::Warning.image(19));
+        inside.append(&alert_name);
+        inside.append(&Icon::Next.image(16));
+        let alert = gtk::Button::builder()
+            .child(&inside)
+            .css_classes(["point-alert"])
+            .tooltip_text("Read the alert")
+            .build();
+        let alert_css = gtk::CssProvider::new();
+        gtk::style_context_add_provider_for_display(
+            &alert.display(),
+            &alert_css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+        let body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .css_classes(["sheet", "point-card"])
+            .build();
+        body.append(&row);
+        body.append(&alert);
+        let clamp = adw::Clamp::builder().maximum_size(460).child(&body).build();
+        let widget = riser(&clamp);
+        Self {
+            widget,
+            swatch,
+            color,
+            fill,
+            arrow,
+            from,
+            wind,
+            gusts,
+            close,
+            alert,
+            alert_name,
+            alert_css,
+        }
+    }
+
+    fn set(&self, r: &PointReading, dark: bool) {
+        self.color.set(r.mark.map(|m| m.color(dark)));
+        self.swatch.set_visible(r.mark.is_some());
+        self.swatch.queue_draw();
+        let nothing = r.fill.is_none() && r.wind.is_none() && r.alerts.is_empty();
+        self.fill.set_label(match &r.fill {
+            Some(f) => f,
+            None if nothing => "Nothing to read here",
+            None => "",
+        });
+        let arrow = r.wind.as_ref().and_then(|w| w.arrow.as_ref());
+        self.arrow.set_visible(arrow.is_some());
+        self.from.set(arrow.map_or(0.0, |a| a.1));
+        self.arrow.queue_draw();
+        self.wind.set_visible(r.wind.is_some());
+        self.gusts.set_visible(false);
+        if let Some(w) = &r.wind {
+            self.wind.set_label(arrow.map_or(&w.words, |a| &a.0));
+            self.wind.set_tooltip_text(Some(&w.line()));
+            self.gusts.set_visible(w.gusts.is_some());
+            self.gusts.set_label(w.gusts.as_deref().unwrap_or_default());
+        }
+        // Without a color to name, the wind leads
+        self.fill.set_visible(r.fill.is_some() || nothing);
+        self.gusts.set_hexpand(r.fill.is_none());
+        self.wind
+            .set_hexpand(r.fill.is_none() && r.wind.as_ref().is_some_and(|w| w.gusts.is_none()));
+        self.alert.set_visible(!r.alerts.is_empty());
+        if let Some(a) = r.alerts.first() {
+            self.alert_name.set_label(&match r.alerts.len() {
+                1 => a.alert.event.clone(),
+                n => format!("{} +{}", a.alert.event, n - 1),
+            });
+            let c = draw::hazard_color(&a.alert.event, dark);
+            let (ink, _) = draw::ink(dark);
+            let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0) as u8;
+            // Most of the way to the ink for the words, so every hazard's color stays readable
+            let mix = |a: f64, b: f64| byte(a + (b - a) * 0.45);
+            self.alert_css.load_from_string(&format!(
+                ".sheet button.point-alert {{ background: rgba({r}, {g}, {b}, 0.24); color: rgb({}, {}, {}); \
+                 box-shadow: inset 0 0 0 1px rgba({r}, {g}, {b}, 0.6); }}",
+                mix(c.0, ink.0),
+                mix(c.1, ink.1),
+                mix(c.2, ink.2),
+                r = byte(c.0),
+                g = byte(c.1),
+                b = byte(c.2),
+            ));
+        }
+    }
+}
+
+pub fn rounded(cr: &gtk::cairo::Context, w: f64, h: f64, r: f64) {
+    use std::f64::consts::FRAC_PI_2 as Q;
+    cr.new_sub_path();
+    cr.arc(w - r, r, r, -Q, 0.0);
+    cr.arc(w - r, h - r, r, 0.0, Q);
+    cr.arc(r, h - r, r, Q, 2.0 * Q);
+    cr.arc(r, r, r, 2.0 * Q, 3.0 * Q);
+    cr.close_path();
+}
+
+/// Holds something that rises from the bottom edge, and takes no touches while down.
+fn riser(child: &impl IsA<gtk::Widget>) -> gtk::Revealer {
+    let r = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideUp)
+        .transition_duration(180)
+        .valign(gtk::Align::End)
+        .child(child)
+        .visible(false)
+        .build();
+    r.connect_child_revealed_notify(|r| {
+        if !r.is_child_revealed() && !r.reveals_child() {
+            r.set_visible(false);
+        }
+    });
+    r
 }
 
 struct MapView {
@@ -293,6 +523,23 @@ fn icon_button(icon: &str, label: &str) -> gtk::Button {
     b
 }
 
+/// A layer button: its icon over its name.
+fn tile(icon: Icon, name: &str) -> gtk::ToggleButton {
+    let inside = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .valign(gtk::Align::Center)
+        .build();
+    inside.append(&icon.image(20));
+    inside.append(&gtk::Label::new(Some(name)));
+    let b = gtk::ToggleButton::builder()
+        .child(&inside)
+        .css_classes(["tile"])
+        .build();
+    b.update_property(&[gtk::accessible::Property::Label(name)]);
+    b
+}
+
 fn label(css: &[&str]) -> gtk::Label {
     gtk::Label::builder()
         .xalign(0.0)
@@ -313,6 +560,7 @@ pub fn open_map_page(stack: &gtk::Stack, opts: MapOptions) {
         .build();
     let down = icon_button("go-down-symbolic", "Close map");
     down.add_css_class("map-close");
+    down.set_visible(false);
     header.pack_start(&down);
 
     let canvas = MapCanvas::new();
@@ -324,18 +572,12 @@ pub fn open_map_page(stack: &gtk::Stack, opts: MapOptions) {
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
         .halign(gtk::Align::End)
-        .valign(gtk::Align::Start)
-        .margin_top(10)
+        .valign(gtk::Align::End)
+        .margin_bottom(GAP)
         .margin_end(10)
         .css_classes(["map-side"])
         .build();
-    let layers = gtk::MenuButton::builder()
-        .icon_name("map-layers-symbolic")
-        .tooltip_text("Layers")
-        .direction(gtk::ArrowType::Left)
-        .css_classes(["touch-icon"])
-        .build();
-    layers.update_property(&[gtk::accessible::Property::Label("Layers")]);
+    let layers = icon_button("map-layers-symbolic", "Layers");
     let zoom = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
@@ -343,9 +585,12 @@ pub fn open_map_page(stack: &gtk::Stack, opts: MapOptions) {
         .build();
     zoom.append(&zoom_in);
     zoom.append(&zoom_out);
+    side.append(&zoom);
     side.append(&recenter);
     side.append(&layers);
-    side.append(&zoom);
+    // Within reach of the thumb that opened the map. Wide windows have it at the top, where a pointer looks.
+    let leave = icon_button("go-down-symbolic", "Close map");
+    side.append(&leave);
 
     let status_text = label(&[]);
     status_text.set_wrap(true);
@@ -370,37 +615,47 @@ pub fn open_map_page(stack: &gtk::Stack, opts: MapOptions) {
     let map = gtk::Overlay::builder().child(&canvas).vexpand(true).build();
     map.add_overlay(&side);
     map.add_overlay(&status);
+    let card = Card::new();
+    map.add_overlay(&card.widget);
 
     // One color at a time
     let grid = gtk::Grid::builder()
-        .column_spacing(8)
-        .row_spacing(8)
+        .column_spacing(7)
+        .row_spacing(7)
         .column_homogeneous(true)
         .build();
     let mut fills: Vec<(Fill, gtk::ToggleButton)> = Vec::new();
     for (i, f) in Fill::ALL.into_iter().enumerate() {
-        let b = gtk::ToggleButton::builder()
-            .label(f.title())
-            .active(f == opts.fill)
-            .build();
+        let b = tile(f.icon(), f.title());
+        b.add_css_class("one");
+        b.set_active(f == opts.fill);
         b.set_group(fills.first().map(|(_, first)| first));
-        grid.attach(&b, i as i32 % 2, i as i32 / 2, 1, 1);
+        grid.attach(&b, i as i32 % 3, i as i32 / 3, 1, 1);
         fills.push((f, b));
     }
 
-    let marks = gtk::Box::builder().spacing(8).homogeneous(true).build();
-    let mark = |label: &str, tip: &str, on: bool| {
-        let b = gtk::ToggleButton::builder()
-            .label(label)
-            .active(on)
-            .tooltip_text(tip)
-            .build();
+    let marks = gtk::Box::builder().spacing(7).homogeneous(true).build();
+    let mark = |icon: Icon, label: &str, tip: &str, on: bool| {
+        let b = tile(icon, label);
+        b.add_css_class("mark");
+        b.set_active(on);
+        b.set_tooltip_text(Some(tip));
         marks.append(&b);
         b
     };
-    let streaks_btn = mark("Wind", "Show the wind as moving streaks", true);
-    let gusts_btn = mark("Gusts", "Show gusts as faster, thinner streaks", false);
-    let alerts_btn = mark("Alerts", "Show NWS warnings, watches, and advisories", true);
+    let streaks_btn = mark(Icon::Wind, "Wind", "Show the wind as moving streaks", true);
+    let gusts_btn = mark(
+        Icon::Gusts,
+        "Gusts",
+        "Show gusts as faster, thinner streaks",
+        false,
+    );
+    let alerts_btn = mark(
+        Icon::Warning,
+        "Alerts",
+        "Show NWS warnings, watches, and advisories",
+        true,
+    );
 
     let play = icon_button("media-playback-start-symbolic", "Play");
     play.set_valign(gtk::Align::Center);
@@ -436,48 +691,57 @@ pub fn open_map_page(stack: &gtk::Stack, opts: MapOptions) {
     let about = label(&["map-about"]);
     about.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let legend = gtk::DrawingArea::builder()
-        .content_height(28)
-        .margin_top(8)
+        .content_height(36)
+        .margin_top(2)
         .margin_bottom(8)
         .hexpand(true)
         .margin_start(14)
         .margin_end(14)
         .build();
-    let credit = label(&["map-credit"]);
-    credit.set_wrap(true);
-    // Wrapped text would otherwise ask for one long line
-    credit.set_max_width_chars(30);
-
-    let menu = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .width_request(264)
-        .css_classes(["map-menu"])
-        .build();
     let heading = |text: &str| {
         let l = label(&["map-heading"]);
         l.set_label(text);
+        l.set_hexpand(true);
         l
     };
+    let sheet_title = gtk::Label::builder()
+        .label("Map layers")
+        .css_classes(["sheet-title"])
+        .build();
+    let put_away = icon_button("window-close-symbolic", "Close");
+    put_away.add_css_class("sheet-close");
+    let head = gtk::CenterBox::new();
+    head.set_center_widget(Some(&sheet_title));
+    head.set_end_widget(Some(&put_away));
+    let sources = gtk::Button::builder()
+        .label("Data and licenses")
+        .halign(gtk::Align::Center)
+        .css_classes(["sheet-link"])
+        .build();
+    sources.connect_clicked(crate::credits::present);
+    let menu = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(7)
+        .css_classes(["sheet", "map-menu"])
+        .build();
+    menu.append(&head);
     menu.append(&heading("Color"));
     menu.append(&grid);
     menu.append(&heading("On top"));
     menu.append(&marks);
-    menu.append(&credit);
-    let popover = gtk::Popover::builder()
-        .child(&menu)
-        .has_arrow(false)
-        // Hangs from the top of its button, within a thumb's reach and clear of the header
-        .valign(gtk::Align::Start)
-        .css_classes(["map-popover"])
-        .build();
-    layers.set_popover(Some(&popover));
+    menu.append(&sources);
+    let sheet = riser(&adw::Clamp::builder().maximum_size(460).child(&menu).build());
 
+    let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    bottom.append(&controls);
+    bottom.append(&about);
+    bottom.append(&legend);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     body.append(&map);
-    body.append(&controls);
-    body.append(&about);
-    body.append(&legend);
+    body.append(&bottom);
+    // The layers cover the time slider first, and only then the map
+    let body = gtk::Overlay::builder().child(&body).build();
+    body.add_overlay(&sheet);
     let page = adw::ToolbarView::new();
     page.add_css_class("map-page");
     page.add_top_bar(&header);
@@ -520,17 +784,8 @@ pub fn open_map_page(stack: &gtk::Stack, opts: MapOptions) {
     };
     let c = close.clone();
     down.connect_clicked(move |_| c());
-    let keys = gtk::EventControllerKey::new();
     let c = close.clone();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key != gdk::Key::Escape {
-            return glib::Propagation::Proceed;
-        }
-        c();
-        glib::Propagation::Stop
-    });
-    page.add_controller(keys);
-
+    leave.connect_clicked(move |_| c());
     let (job_tx, job_rx) = async_channel::unbounded::<Job>();
     let (done_tx, done_rx) = async_channel::unbounded::<(String, Result<Done, String>)>();
     let fixed_now = opts.fixed_now;
@@ -572,7 +827,13 @@ pub fn open_map_page(stack: &gtk::Stack, opts: MapOptions) {
             time,
             legend,
             about,
-            credit,
+            layers,
+            down,
+            leave,
+            put_away,
+            sheet,
+            bottom,
+            card,
             status,
             status_text,
             retry,
@@ -622,9 +883,24 @@ pub fn open_map_page(stack: &gtk::Stack, opts: MapOptions) {
         }
     });
     map.sync_fill();
+    let keys = gtk::EventControllerKey::new();
+    let (c, w) = (close.clone(), Rc::downgrade(&map));
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key != gdk::Key::Escape {
+            return glib::Propagation::Proceed;
+        }
+        // One thing at a time: the layers, then the card, then the map
+        let mut done = false;
+        with(&w, |m| done = m.put_down());
+        if !done {
+            c();
+        }
+        glib::Propagation::Stop
+    });
+    page.add_controller(keys);
 
     #[cfg(feature = "look")]
-    look::script(&map, &layers, close);
+    look::script(&map, close);
 
     let canvas = map.ui.canvas.clone();
     glib::spawn_future_local(async move {
@@ -801,6 +1077,14 @@ impl MapView {
         let w = weak();
         ui.canvas
             .connect_paint(move |snap, vw, vh| with(&w, |m| m.paint(snap, vw, vh)));
+        // Names are left out under the card, once it is where it stays
+        let w = weak();
+        ui.card.widget.connect_child_revealed_notify(move |_| {
+            with(&w, |m| {
+                m.overlay_dirty.set(true);
+                m.ui.canvas.queue_draw();
+            })
+        });
         let w = weak();
         ui.canvas.connect_resized(move |vw, vh| {
             with(&w, |m| {
@@ -811,7 +1095,10 @@ impl MapView {
                     let w = Rc::downgrade(m);
                     glib::idle_add_local_once(move || {
                         with(&w, |m| {
-                            m.ui.zoom.set_visible(vw >= WIDE);
+                            let wide = vw >= WIDE;
+                            m.ui.zoom.set_visible(wide);
+                            m.ui.down.set_visible(wide);
+                            m.ui.leave.set_visible(!wide);
                             m.refresh();
                         })
                     });
@@ -828,6 +1115,7 @@ impl MapView {
                     m.step.get() > NOW,
                     m.opts.units,
                     m.dark.get(),
+                    m.pin_reading().and_then(|r| r.mark),
                 );
             });
         });
@@ -849,6 +1137,31 @@ impl MapView {
                 let (v, p) = (m.view.get(), &m.opts.place);
                 m.glide(Viewport::new(p.lat, p.lon, DEFAULT_ZOOM, v.w, v.h), 320);
             });
+        });
+        let w = weak();
+        ui.layers
+            .connect_clicked(move |_| with(&w, |m| m.show_layers(!m.ui.sheet.reveals_child())));
+        let w = weak();
+        ui.put_away
+            .connect_clicked(move |_| with(&w, |m| m.show_layers(false)));
+        let w = weak();
+        ui.sheet
+            .child()
+            .unwrap()
+            .add_controller(swipe_down(move || with(&w, |m| m.show_layers(false))));
+        let w = weak();
+        ui.card
+            .widget
+            .child()
+            .unwrap()
+            .add_controller(swipe_down(move || with(&w, |m| m.unpin())));
+        let w = weak();
+        ui.card.close.connect_clicked(move |_| with(&w, |m| m.unpin()));
+        let w = weak();
+        ui.card.alert.connect_clicked(move |_| {
+            with(&w, |m| {
+                m.open_pin_alerts();
+            })
         });
         let w = weak();
         ui.retry.connect_clicked(move |_| with(&w, |m| m.act()));
@@ -945,6 +1258,7 @@ impl MapView {
                     id.remove();
                 }
                 m.stop_glide();
+                gtk::style_context_remove_provider_for_display(&p.display(), &m.ui.card.alert_css);
                 m.queue.borrow_mut().clear();
                 // Workers stop, their sender drops, and the receive loop lets go of the map
                 m.jobs.close();
@@ -1259,17 +1573,6 @@ impl MapView {
         self.touched.set(Instant::now());
         let f = self.fill.get();
         self.toggle_play_off();
-        let credits: Vec<&str> = f
-            .credit()
-            .into_iter()
-            .chain([
-                "Forecast: <a href=\"https://open-meteo.com/\">Open-Meteo.com</a> \
-                 (<a href=\"https://creativecommons.org/licenses/by/4.0/\">CC BY 4.0</a>), averaged between points",
-                "Alerts: NWS",
-                "Map: Natural Earth, US Census, <a href=\"https://www.geonames.org/\">GeoNames</a>",
-            ])
-            .collect();
-        self.ui.credit.set_markup(&format!("{}.", credits.join(". ")));
         self.ui.legend.set_visible(f != Fill::None);
         self.ui.about.set_visible(f == Fill::None);
         self.ui.legend.queue_draw();
@@ -2051,63 +2354,71 @@ impl MapView {
                 (false, false) => "Pick a color or turn on the wind in Layers.",
             });
 
-        let words = self
-            .pin
-            .get()
-            .map(|(lat, lon)| self.reading(lat, lon).join(", "))
-            .unwrap_or_default();
+        let reading = self.pin_reading();
+        if let Some(r) = &reading {
+            ui.card.set(r, self.dark.get());
+        }
+        ui.legend.queue_draw();
+        let words = reading.map_or(String::new(), |r| {
+            r.fill
+                .into_iter()
+                .chain(r.wind.map(|w| w.line()))
+                .chain(r.alerts.iter().map(|a| a.alert.event.clone()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
         ui.canvas
             .update_property(&[gtk::accessible::Property::Description(&words)]);
     }
 
-    /// Wind at a point in words, when it is on show.
-    fn wind_words(&self, model: Option<&Grid<Reading>>, lat: f64, lon: f64) -> Option<String> {
+    /// Wind at a point, when it is on show.
+    fn wind_at(&self, model: Option<&Grid<Reading>>, lat: f64, lon: f64) -> Option<WindReading> {
         if !self.wind_on() && self.fill.get() != Fill::Speed {
             return None;
         }
         let units = self.opts.units;
         let Some(r) = model.and_then(|g| g.at(lat, lon)) else {
-            return Some("Wind not loaded here".into());
+            return Some(WindReading {
+                words: "Wind not loaded".into(),
+                arrow: None,
+                gusts: None,
+            });
         };
-        let mut s = if r.wind_kmh < 3.0 {
-            "Calm".to_string()
-        } else {
-            let from = deg_to_cardinal(r.from_deg.round() as u16 % 360);
-            format!("{from} {:.0} {}", units.wind(r.wind_kmh), units.wind_unit())
-        };
+        let speed = format!("{:.0} {}", units.wind(r.wind_kmh), units.wind_unit());
+        let calm = r.wind_kmh < 3.0;
         let asked = self.ui.gusts_btn.is_active();
-        match r.gust_kmh {
+        let gusts = match r.gust_kmh {
             Some(g) if asked || units.wind(g) - units.wind(r.wind_kmh) >= 5.0 => {
-                s += &format!(", gusts {:.0}", units.wind(g));
+                Some(format!("gusts {:.0}", units.wind(g)))
             }
-            None if asked => s += ", gusts not reported",
-            _ => {}
-        }
-        Some(s)
+            None if asked => Some("gusts not reported".into()),
+            _ => None,
+        };
+        Some(WindReading {
+            words: if calm {
+                "Calm".into()
+            } else {
+                format!(
+                    "{} {speed}",
+                    deg_to_cardinal(r.from_deg.round().rem_euclid(360.0) as u16)
+                )
+            },
+            arrow: (!calm).then_some((speed, r.from_deg)),
+            gusts,
+        })
     }
 
-    /// Everything on show at a point, a line each: the color, the wind, then alerts. Says so when a value is
-    /// not known.
-    fn reading(&self, lat: f64, lon: f64) -> Vec<String> {
+    /// What is on show at the pin.
+    fn pin_reading(&self) -> Option<PointReading> {
+        let (lat, lon) = self.pin.get()?;
         let model = self.model_at(self.shown_time());
-        let mut lines: Vec<String> = [
-            self.fill_words(model.as_ref(), lat, lon),
-            self.wind_words(model.as_ref(), lat, lon),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let alerts = self.alerts_at(lat, lon);
-        if let Some(a) = alerts.first() {
-            lines.push(match alerts.len() {
-                1 => format!("{} ›", a.alert.event),
-                n => format!("{} +{} ›", a.alert.event, n - 1),
-            });
-        }
-        if lines.is_empty() {
-            lines.push("Nothing to read here".into());
-        }
-        lines
+        let (fill, mark) = self.fill_at(model.as_ref(), lat, lon).unzip();
+        Some(PointReading {
+            fill: fill.filter(|f| !f.is_empty()),
+            mark: mark.flatten(),
+            wind: self.wind_at(model.as_ref(), lat, lon),
+            alerts: self.alerts_at(lat, lon),
+        })
     }
 
     /// Alerts on show that cover a point, most serious first.
@@ -2124,44 +2435,64 @@ impl MapView {
         })
     }
 
-    fn fill_words(&self, model: Option<&Grid<Reading>>, lat: f64, lon: f64) -> Option<String> {
+    /// The color's meaning at a point, and where that is on its key. Says so when it is not known.
+    fn fill_at(&self, model: Option<&Grid<Reading>>, lat: f64, lon: f64) -> Option<(String, Option<Mark>)> {
         let units = self.opts.units;
         let here = model.and_then(|g| g.at(lat, lon));
         if !self.fill_ready() {
             return None;
         }
-        Some(match self.fill.get() {
-            Fill::None | Fill::Speed => return None,
+        let plain = |s: &str| Some((s.to_string(), None));
+        match self.fill.get() {
+            Fill::None => None,
+            // The wind beside it says the rest
+            Fill::Speed => here.map(|r| (String::new(), Some(Mark::Speed(r.wind_kmh)))),
             Fill::Precip if !self.radar_shown() => match here.and_then(|r| Some((r.precip_mm?, r.kind()))) {
-                None => "Forecast not loaded here".into(),
-                Some((mm, _)) if mm < 0.1 => "Dry".into(),
-                Some((mm, kind)) => format!("{}, {}", kind.noun(), units.format_precip_rate(mm)),
+                None => plain("Forecast not loaded"),
+                Some((mm, _)) if mm < 0.1 => plain("Dry"),
+                Some((mm, kind)) => Some((
+                    format!(
+                        "{}, {} {}",
+                        kind.noun(),
+                        units.format_precip_rate(mm),
+                        units.precip_unit()
+                    ),
+                    Some(Mark::Echo(kind, draw::rate_to_dbz(mm))),
+                )),
             },
             Fill::Precip => {
                 if !self.sector().bounds().contains(lat, lon) {
-                    return Some("Outside radar coverage".into());
+                    return plain("Outside radar coverage");
                 }
                 match self.sample(lat, lon) {
-                    None => "Radar not loaded here".into(),
-                    Some(0) => "No precipitation on radar".into(),
+                    None => plain("Radar not loaded"),
+                    Some(0) => plain("Dry on radar"),
                     Some(i) => {
-                        let d = imagery::dbz(i);
+                        let dbz = imagery::dbz(i);
+                        let how = imagery::dbz_word(dbz);
                         // Radar cannot tell the kind, so this is the model's word
-                        let kind = here.map_or(String::new(), |r| {
-                            format!(", likely {}", r.kind().noun().to_lowercase())
+                        let (kind, noun) = here.map_or((PrecipKind::None, "precipitation".into()), |r| {
+                            (r.kind(), r.kind().noun().to_lowercase())
                         });
-                        format!("{d:.0} dBZ, {}{kind}", imagery::dbz_word(d))
+                        let mut words = match how.split_once(',') {
+                            Some((strength, more)) => format!("{strength} {noun},{more}"),
+                            None => format!("{how} {noun}"),
+                        };
+                        words[..1].make_ascii_uppercase();
+                        Some((words, Some(Mark::Echo(kind, dbz))))
                     }
                 }
             }
             Fill::Clouds => match self.sample(lat, lon) {
-                None => "Satellite not loaded here".into(),
-                Some(0) => "Clear or low cloud".into(),
-                Some(b) => format!(
-                    "Cloud top {:.0}{}",
-                    units.temp(f64::from(b) - imagery::IR_OFFSET),
-                    units.temp_unit()
-                ),
+                None => plain("Satellite not loaded"),
+                Some(0) => plain("Clear or low cloud"),
+                Some(b) => {
+                    let c = f64::from(b) - imagery::IR_OFFSET;
+                    Some((
+                        format!("Cloud top {:.0}{}", units.temp(c), units.temp_unit()),
+                        Some(Mark::CloudTop(c)),
+                    ))
+                }
             },
             Fill::Smoke if self.step.get() > NOW => {
                 let f = self.particles.borrow();
@@ -2169,32 +2500,34 @@ impl MapView {
                     .value
                     .as_ref()
                     .and_then(|(_, s)| s.at_time(self.shown_time())?.at(lat, lon));
-                match v {
-                    None => "Smoke forecast not loaded here".into(),
-                    Some(v) => {
-                        let level = SmokeDensity::ALL
-                            .into_iter()
-                            .zip(draw::PARTICLES)
-                            .rfind(|(_, from)| v >= *from);
-                        let word = level.map_or("Clean air".into(), |(d, _)| {
-                            format!("{} smoke or haze", d.label())
-                        });
-                        format!("{word}, PM2.5 {v:.0}")
-                    }
-                }
+                let Some(v) = v else {
+                    return plain("Smoke not loaded");
+                };
+                let level = SmokeDensity::ALL
+                    .into_iter()
+                    .zip(draw::PARTICLES)
+                    .rfind(|(_, from)| v >= *from)
+                    .map(|(d, _)| d);
+                Some(match level {
+                    None => ("Clean air".into(), None),
+                    Some(d) => (format!("{} smoke", d.label()), Some(Mark::Smoke(d))),
+                })
             }
             Fill::Smoke => match &self.smoke.borrow().value {
-                None => "Smoke analysis not loaded".into(),
+                None => plain("Smoke not loaded"),
                 Some(s) => match s.densest_at(lat, lon) {
-                    Some(d) => format!("{} smoke overhead", d.label()),
-                    None => "No smoke seen here".into(),
+                    Some(d) => Some((format!("{} smoke", d.label()), Some(Mark::Smoke(d)))),
+                    None => plain("No smoke seen here"),
                 },
             },
             Fill::Temp => match here {
-                None => "Temperature not loaded here".into(),
-                Some(r) => format!("{:.0}{}", units.temp(r.temp_c), units.temp_unit()),
+                None => plain("Temperature not loaded"),
+                Some(r) => Some((
+                    format!("{:.0}{}", units.temp(r.temp_c), units.temp_unit()),
+                    Some(Mark::Temp(r.temp_c)),
+                )),
             },
-        })
+        }
     }
 
     /// The raster reading under a point, if its tile has loaded.
@@ -2239,34 +2572,91 @@ impl MapView {
         self.tap_wait.replace(Some(id));
     }
 
-    /// Marks a point and reads what is on show there. Tapping the pin removes it, and tapping its reading
-    /// opens the alerts it names.
+    /// Marks a point and reads what is on show there. Tapping the mark again removes it, and a tap with the
+    /// layers up only puts those away.
     fn inspect(self: &Rc<Self>, x: f64, y: f64) {
         self.touched.set(Instant::now());
+        if self.ui.sheet.reveals_child() {
+            self.show_layers(false);
+            return;
+        }
         let v = self.view.get();
         if let Some((lat, lon)) = self.pin.get() {
             let (px, py) = v.to_screen(lat, lon);
-            let on_pin = (x - px).hypot(y - py) < 22.0;
-            let on_label = self.overlay.borrow().as_ref().is_some_and(|o| {
-                let (l, t, w, _) = draw::placed(&o.view, &v, MARGIN);
-                let k = w / (o.view.w + MARGIN * 2.0);
-                o.pin_label.is_some_and(|b| {
-                    (l + b.0 * k..=l + b.2 * k).contains(&x) && (t + b.1 * k..=t + b.3 * k).contains(&y)
-                })
-            });
-            if on_label && !on_pin && self.open_pin_alerts() {
-                return;
-            }
-            if on_pin || on_label {
-                self.pin.set(None);
-                self.overlay_dirty.set(true);
-                self.refresh();
+            if (x - px).hypot(y - py) < 22.0 {
+                self.unpin();
                 return;
             }
         }
         self.pin.set(Some(v.to_lat_lon(x, y)));
         self.overlay_dirty.set(true);
         self.refresh();
+        self.lift();
+        // A point the card would cover moves up above it
+        let edge = v.h - f64::from(self.card_height()) - 34.0;
+        if y > edge {
+            self.glide(v.panned(0.0, edge - y), 220);
+        }
+    }
+
+    fn unpin(self: &Rc<Self>) {
+        self.pin.set(None);
+        self.overlay_dirty.set(true);
+        self.lift();
+        self.refresh();
+    }
+
+    fn show_layers(self: &Rc<Self>, show: bool) {
+        raise(&self.ui.sheet, show);
+        if show {
+            self.ui.layers.add_css_class("open");
+        } else {
+            self.ui.layers.remove_css_class("open");
+        }
+        self.lift();
+    }
+
+    /// Puts away what is up, top first. False when nothing was.
+    fn put_down(self: &Rc<Self>) -> bool {
+        if self.ui.sheet.reveals_child() {
+            self.show_layers(false);
+        } else if self.pin.get().is_some() {
+            self.unpin();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn card_height(&self) -> i32 {
+        self.natural_height(&self.ui.card.widget)
+    }
+
+    /// How tall a riser is once it is up.
+    fn natural_height(&self, r: &gtk::Revealer) -> i32 {
+        let width = self.ui.canvas.width().max(-1);
+        r.child()
+            .map_or(0, |c| c.measure(gtk::Orientation::Vertical, width).1)
+    }
+
+    /// Shows the card when there is a point to read, and keeps the map's buttons above whatever is up.
+    fn lift(&self) {
+        let ui = &self.ui;
+        let sheet = ui.sheet.reveals_child();
+        let card = self.pin.get().is_some() && !sheet;
+        raise(&ui.card.widget, card);
+        let up = if sheet {
+            (self.natural_height(&ui.sheet) - ui.bottom.height()).max(0)
+        } else if card {
+            self.card_height()
+        } else {
+            0
+        };
+        if ui.side.margin_bottom() != up + GAP {
+            ui.side.set_margin_bottom(up + GAP);
+            self.overlay_dirty.set(true);
+            ui.canvas.queue_draw();
+        }
     }
 
     /// Opens the details of the alerts at the pin, if there are any.
@@ -2442,15 +2832,19 @@ impl MapView {
     /// Areas under the floating buttons and cards, in map pixels.
     fn covered(&self) -> Vec<(f64, f64, f64, f64)> {
         let ui = &self.ui;
-        [ui.side.upcast_ref::<gtk::Widget>(), ui.status.upcast_ref()]
-            .into_iter()
-            .filter(|w| w.is_visible())
-            .filter_map(|w| w.compute_bounds(&ui.canvas))
-            .map(|b| {
-                let (x, y) = (f64::from(b.x()), f64::from(b.y()));
-                (x, y, x + f64::from(b.width()), y + f64::from(b.height()))
-            })
-            .collect()
+        [
+            ui.side.upcast_ref::<gtk::Widget>(),
+            ui.status.upcast_ref(),
+            ui.card.widget.upcast_ref(),
+        ]
+        .into_iter()
+        .filter(|w| w.is_visible())
+        .filter_map(|w| w.compute_bounds(&ui.canvas))
+        .map(|b| {
+            let (x, y) = (f64::from(b.x()), f64::from(b.y()));
+            (x, y, x + f64::from(b.width()), y + f64::from(b.height()))
+        })
+        .collect()
     }
 
     /// Colors, borders, hazards, and names are drawn once with a margin and then moved as textures.
@@ -2483,7 +2877,10 @@ impl MapView {
         let mut lines = Vec::new();
         // The place carries its own reading once there is one
         if let Some(r) = model.as_ref().and_then(|g| g.at(place.lat, place.lon)) {
-            lines.extend(self.wind_words(model.as_ref(), place.lat, place.lon));
+            lines.extend(
+                self.wind_at(model.as_ref(), place.lat, place.lon)
+                    .map(|w| w.line()),
+            );
             if fill == Fill::Temp {
                 lines.push(format!(
                     "{:.0}{}",
@@ -2506,10 +2903,7 @@ impl MapView {
             coverage: self.radar_shown().then(|| self.sector().bounds()),
             place: (&place.name, place.lat, place.lon),
             lines,
-            pin: self
-                .pin
-                .get()
-                .map(|(lat, lon)| (lat, lon, self.reading(lat, lon))),
+            pin: self.pin.get(),
             margin: MARGIN,
             settled: !self.moving.get(),
             covered: self.covered(),
@@ -2532,10 +2926,10 @@ impl MapView {
             };
             Some(px.texture())
         };
-        let (mut labels, mut pin_label) = (Vec::new(), None);
+        let mut labels = Vec::new();
         let under = sheet(&mut |cr| draw::under(cr, &scene));
         let over = sheet(&mut |cr| {
-            (labels, pin_label) = draw::over(cr, &scene)?;
+            labels = draw::over(cr, &scene)?;
             Ok(())
         });
         if let (Some(under), Some(over)) = (under, over) {
@@ -2543,7 +2937,6 @@ impl MapView {
             self.overlay.replace(Some(Overlay {
                 under,
                 over,
-                pin_label,
                 labels,
                 view: *v,
                 settled: scene.settled,
@@ -2637,7 +3030,7 @@ pub mod look {
     /// `WEATHER_LOOK_STEP` moves the time slider and `WEATHER_LOOK_GUSTS` turns gusts on.
     /// `WEATHER_LOOK_MENU` opens the layers menu.
     /// `WEATHER_LOOK_TAP=lat,lon` taps the map, and `WEATHER_LOOK_OPEN` then opens the alerts there; `WEATHER_LOOK_LEAK` works it hard and then closes it.
-    pub(super) fn script(map: &Rc<MapView>, layers: &gtk::MenuButton, close: Rc<dyn Fn()>) {
+    pub(super) fn script(map: &Rc<MapView>, close: Rc<dyn Fn()>) {
         let weak = Rc::downgrade(map);
         if let Some(step) = std::env::var("WEATHER_LOOK_STEP")
             .ok()
@@ -2649,8 +3042,10 @@ pub mod look {
             .gusts_btn
             .set_active(std::env::var_os("WEATHER_LOOK_GUSTS").is_some());
         if std::env::var_os("WEATHER_LOOK_MENU").is_some() {
-            let layers = layers.clone();
-            glib::timeout_add_local_once(Duration::from_millis(900), move || layers.popup());
+            let weak = weak.clone();
+            glib::timeout_add_local_once(Duration::from_millis(900), move || {
+                with(&weak, |m| m.show_layers(true));
+            });
         }
         if let Ok(at) = std::env::var("WEATHER_LOOK_TAP") {
             let at: Vec<f64> = at.split(',').filter_map(|n| n.parse().ok()).collect();
