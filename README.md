@@ -1,33 +1,39 @@
+<div align="center">
+
 <img src="pkg/io.github.solidsilver.Vane.svg" width="64" height="64" alt="">
 
 # Vane
 
-A tool-grade weather instrument for Linux phones and desktops, built first for a OnePlus 6T running Phosh.
+A weather app for Linux phones and desktops that shows how much the forecast could vary.
 
-![Vane on a phone: the next 12 hours, a picked time in the next 2 days, the map with precipitation and wind, and an alert (sample data)](docs/screenshots.png)
+[![Check](https://img.shields.io/github/actions/workflow/status/Solidsilver/vane/check.yml?branch=main&label=check)](https://github.com/Solidsilver/vane/actions/workflows/check.yml) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-One continuous time strip from now to day ten — vertical on phones, horizontal on wide windows — paired with a multi-layer offline-basemap weather map, built with Rust, GTK4, libadwaita, and custom Cairo/GSK drawing:
+[Install](#install) · [Development](#development) · [Privacy](#privacy) · [AI use](#ai-use) · [Credits](CREDITS.md)
 
-- **Honest uncertainty:** Temperature is drawn as an ensemble spread band (80% p10–p90 or 50% p25–p75). Without a fresh station reading, an uncertain current temperature becomes a range (e.g. `26–35°`), and a picked hour spells out its likely range. Past day 3, timestamps become honest parts of day (`Thu 31, afternoon`).
-- **Solid expected, hollow high-end:** Precipitation bars show expected intensity solid and high-end p90 as an outline; uncertain snow draws hollow only, and freezing rain is flagged distinctly. A dashed `32°` freezing line marks rain/snow transitions.
-- **Daylight as paper:** Clear daylight is brightest, overcast is dimmer, night is pure OLED black in dark mode. Daylight, cloud shading, and the likely range can each be turned off.
-- **Any length of time:** Pinch the graph, or use the slider, to show from 6 hours to 10 days, and keep the lengths you use. One finger picks a time; two fingers scroll. The next 90 minutes come in quarter hours.
-- **Alerts taken apart:** National Weather Service alerts follow a pattern, so Vane pulls out the figures (`Gusts 45–55 mph`), the impacts, and what to do, and picks out the right alert when several are written as one. Text that does not fit is shown whole, and the original is always a tap away.
-- **Layered map:** pick one color, add any marks, and move one time slider from 2 hours ago to 24 hours ahead. Colors are **Precip** (NEXRAD radar up to now, then the forecast, tinted by rain, snow, or ice), **Clouds** (GOES infrared), **Smoke** (NOAA plumes, then PM2.5 forecast), **Temp**, and wind **Speed**. Marks are free-floating **wind streaks**, faster **gust streaks**, and **NWS alerts**. Pan, pinch, fling, and tap to read everything on show. The base map is bundled and works offline (2 MB, Natural Earth, US Census, GeoNames, no API key).
-- **US-first, keyless data & alerts:** Live NWS METAR observations (`KGEG`, etc.) and official CAP alerts, Open-Meteo 11-day forecast + 31-run GFS ensemble + 15-min precipitation + US AQI/PM2.5, SQLite WAL cache with offline degradation, opt-in GeoClue2 GPS + saved places, and a systemd user timer (`vane --check-alerts`) for native Phosh notifications.
+</div>
 
-## Source
+- Zoom from 6 hours to 10 days on one graph. Tap a time for details.
+- Read the shaded band around the temperature line. The wider it gets, the more the forecasts disagree.
+- Follow rain, clouds, smoke and wind on the map. The base map works offline.
+- Save places worldwide or use your current location. In the US, you can also check radar, nearby weather stations and National Weather Service alerts.
 
-| Part | Job |
-| --- | --- |
-| [core](core/src/lib.rs) | Pure-Rust engine: NWS obs & alerts, Open-Meteo forecast/ensemble/AQI/geocoding, IEM NEXRAD & GOES imagery, NOAA smoke & hazard polygons, bundled vector basemap, SQLite WAL cache |
-| [app](app/src/main.rs) | GTK4 + libadwaita UI: [strip](app/src/strip.rs) vertical/horizontal time graph, [range](app/src/range.rs) its length and options, [glyph](app/src/glyph.rs) sky and line icons, [alert_sheet](app/src/alert_sheet.rs) alerts, [map_view](app/src/map_view.rs) / [map_canvas](app/src/map_canvas.rs) / [map_draw](app/src/map_draw.rs) / [map_wind](app/src/map_wind.rs) layered map, [location](app/src/location.rs) GeoClue2 GPS, [notify](app/src/notify.rs) Phosh notifications |
-| [tools](tools/build_basemap.py) | Rebuilds the bundled offline vector map (`core/data/basemap.bin`) |
-| [design](design) | Interactive UI mockups and Vane icon explorations |
+![Vane on a phone showing the forecast, a selected hour, the weather map and an alert with sample data](docs/screenshots.png)
 
-## Build and run
+## Install
 
-You need Linux with Rust 1.92 or later, GTK 4.16, libadwaita 1.10, Pango 1.56, SQLite, CMake, and a C compiler.
+Build Vane from source:
+
+```sh
+git clone https://github.com/Solidsilver/vane.git
+cd vane
+```
+
+### On Linux
+
+You’ll need Rust 1.92 or newer, Cargo, a C compiler, CMake, pkg-config and glib-compile-resources. Install the development files for GTK 4.16+, libadwaita 1.10+, Pango 1.56+ and SQLite.
+
+<details>
+<summary><strong>Packages for Alpine, Fedora and Arch</strong></summary>
 
 ```sh
 # Alpine or postmarketOS
@@ -36,38 +42,43 @@ sudo apk add rust cargo cmake pkgconf gtk4.0-dev libadwaita-dev sqlite-dev
 sudo dnf install rust cargo cmake gcc gtk4-devel libadwaita-devel sqlite-devel
 # Arch
 sudo pacman -S rust cmake pkgconf gtk4 libadwaita sqlite
-
-cargo build --release
-WEATHER_FONTS=pkg/fonts target/release/vane   # try it
-bash install.sh                               # or install it for your user, in ~/.local
 ```
 
-`install.sh` also turns on a systemd user timer that checks for US weather alerts every 15 minutes. Without systemd the app works, but alerts only show while it is open.
-
-### On a phone, from another computer
-
-With Docker, no other packages are needed. The first run builds an Alpine image, which takes a while.
+</details>
 
 ```sh
-sh build.sh                    # target/phone/release/vane, for Alpine-based systems such as postmarketOS
-bash install.sh user@phone     # copies it over SSH
+cargo build --release
+bash install.sh
 ```
 
-The build is for the CPU type of the computer. For an ARM64 phone, build on an ARM64 computer or set `VANE_PLATFORM=linux/arm64`.
+This installs Vane in `~/.local/bin` and adds it to your app menu. To try it before installing, run `WEATHER_FONTS=pkg/fonts target/release/vane` after the build.
 
-### Checks
+### On a phone from another computer
 
-`sh test.sh` runs the linters, the unit tests, and the app itself inside a headless Phosh compositor, and leaves screenshots in `target/look`. It needs Docker.
+For Alpine-based systems such as postmarketOS, build with Docker and install over SSH. The phone needs compatible GTK, libadwaita, Pango and SQLite libraries. Replace `user@phone` with your SSH login and host.
+
+```sh
+sh build.sh
+bash install.sh user@phone
+```
+
+Docker builds for the host CPU by default. For an ARM64 phone on a different architecture, use `VANE_PLATFORM=linux/arm64 sh build.sh` for the first build. Docker needs ARM64 emulation for this.
+
+### Background alerts
+
+Both install methods try to enable a systemd user timer that checks for US alerts about every 15 minutes. Without the timer, open Vane to check alerts.
+
+## Development
+
+The [GTK interface](app/src/main.rs) and [weather data and cache](core/src/lib.rs) are written in Rust. Run `sh test.sh` with Docker to lint the code, run unit tests, validate the app metadata and test the interface under headless Phoc. Screenshots go in `target/look`.
 
 ## Privacy
 
-Vane has no accounts, no analytics, and no server of its own. To get weather it sends these to the services in [CREDITS.md](CREDITS.md):
+Vane has no accounts, analytics or server of its own. It sends place searches and forecast coordinates to Open-Meteo. It also sends coordinates to the US National Weather Service for places that may be in its coverage area. Map requests can reveal the area you’re viewing to Open-Meteo, NOAA and the Iowa Environmental Mesonet.
 
-- **Your places**, to Open-Meteo and, in the US, the National Weather Service. GPS is off until you turn it on, and is rounded to about 1 km before it is stored or sent.
-- **The area the map shows**, to Open-Meteo, NOAA, and the Iowa Environmental Mesonet.
-- **What you type in the place search**, to Open-Meteo.
+GPS is off by default. When you turn it on, Vane rounds latitude and longitude to two decimal places before saving or sending them. Turning it off clears the saved location and associated cache entries.
 
-Places and downloaded weather stay in `~/.config/vane` and `~/.local/share/vane`, which only your user can open. Turning GPS off deletes the stored location and the downloads that could reveal it.
+By default, Vane stores settings and saved places in `~/.config/vane` and downloaded weather in `~/.local/share/vane`.
 
 ## AI use
 

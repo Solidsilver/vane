@@ -9,9 +9,9 @@
     <name>Solidsilver</name>
   </developer>
   <description>
-    <p>Vane shows the next ten days on one continuous graph, with the range the forecast models disagree over drawn in.</p>
-    <p>A full-screen map adds radar, clouds, smoke, temperature, moving wind, and US weather alerts, from two hours ago to a day ahead. It is made for Linux phones and also fits the desktop.</p>
-    <p>Forecasts work worldwide. Alerts, station measurements, and radar cover the United States.</p>
+    <p>Zoom from six hours to ten days on a single forecast graph. A shaded band shows the likely temperature range. Tap a time to see the details.</p>
+    <p>Explore rain, clouds, smoke, temperature and wind on the map. The base map is available offline.</p>
+    <p>Save places worldwide or use your current location. In the US, you can also check radar, nearby weather stations and National Weather Service alerts.</p>
   </description>
   <launchable type="desktop-id">io.github.solidsilver.Vane.desktop</launchable>
   <url type="homepage">https://github.com/Solidsilver/vane</url>
