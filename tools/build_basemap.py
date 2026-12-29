@@ -1,10 +1,10 @@
 """Builds core/data/basemap.bin, the vector base map bundled with the app.
 
-Run only to refresh the data; the result is checked in.
-  python3 -m venv v && v/bin/pip install shapely pyshp && v/bin/python tools/build_basemap.py <dir>
+Run only to refresh the data; the result is checked in:  just basemap
+That downloads the data and calls this with <dir>.
 
 <dir> holds one unzipped folder per dataset:
-  ne_10m_* / ne_50m_*   https://naciscdn.org/naturalearth (public domain)
+  ne_10m_* / ne_50m_*   https://naturalearth.s3.amazonaws.com (public domain)
   county                https://www2.census.gov/geo/tiger/GENZ2023/shp/cb_2023_us_county_5m.zip (public domain)
   cities                https://download.geonames.org/export/dump/cities5000.zip (CC BY 4.0, GeoNames)
 

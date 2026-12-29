@@ -1,7 +1,6 @@
 """Writes THIRD_PARTY_LICENSES.txt: the license texts of every Rust crate built into Vane.
 
-Run after changing dependencies:  sh cargo.sh fetch, then in the same container
-  docker run --rm -v vane-cargo:/root/.cargo/registry -v "$PWD:/src" -w /src vane-build python3 tools/licenses.py
+Run after changing dependencies:  just licenses
 """
 import collections, json, pathlib, subprocess
 
