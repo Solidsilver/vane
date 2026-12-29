@@ -6,7 +6,7 @@
 
 A weather app for Linux phones and desktops that shows how much the forecast could vary.
 
-[![Check](https://img.shields.io/github/actions/workflow/status/Solidsilver/vane/check.yml?branch=main&label=check)](https://github.com/Solidsilver/vane/actions/workflows/check.yml) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Solidsilver/vane)](https://github.com/Solidsilver/vane/releases/latest) [![Check](https://img.shields.io/github/actions/workflow/status/Solidsilver/vane/check.yml?branch=main&label=check)](https://github.com/Solidsilver/vane/actions/workflows/check.yml) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
 [Install](#install) · [Development](#development) · [Data sources](#data-sources) · [Privacy](#privacy) · [AI use](#ai-use) · [Credits](CREDITS.md)
 
@@ -21,16 +21,24 @@ A weather app for Linux phones and desktops that shows how much the forecast cou
 
 ## Install
 
-Build Vane from source:
+### postmarketOS and Alpine
+
+The download needs Alpine 3.25 or newer, or a system based on it. On the phone or computer:
 
 ```sh
-git clone https://github.com/Solidsilver/vane.git
-cd vane
+sudo apk add libadwaita sqlite-libs
+wget https://github.com/Solidsilver/vane/releases/latest/download/vane-$(uname -m).tar.gz
+tar -xzf vane-$(uname -m).tar.gz
+sh vane-$(uname -m)/install.sh
 ```
 
-### On Linux
+This installs Vane in `~/.local/bin` and adds it to your app menu. To upgrade, do the same again. SHA-256 checksums are attached to each [release](https://github.com/Solidsilver/vane/releases).
 
-You’ll need Rust 1.92 or newer, Cargo, a C compiler, CMake, pkg-config, and glib-compile-resources. Install the development files for GTK 4.16+, libadwaita 1.10+, Pango 1.56+ and SQLite.
+To install on a phone from another computer, download the phone's version there, unpack it, and run `sh install.sh user@phone` in its folder.
+
+### Other systems
+
+Build Vane from source. You’ll need Rust 1.92 or newer, Cargo, a C compiler, CMake, pkg-config, and glib-compile-resources. Install the development files for GTK 4.16+, libadwaita 1.10+, Pango 1.56+ and SQLite.
 
 <details>
 <summary><strong>Packages for Alpine, Fedora and Arch</strong></summary>
@@ -47,30 +55,34 @@ sudo pacman -S rust cmake pkgconf gtk4 libadwaita sqlite
 </details>
 
 ```sh
+git clone https://github.com/Solidsilver/vane.git
+cd vane
 cargo build --release
-bash install.sh
+sh install.sh
 ```
 
-This installs Vane in `~/.local/bin` and adds it to your app menu. To try it before installing, run `WEATHER_FONTS=pkg/fonts target/release/vane` after the build.
-
-### On a phone from another computer
-
-For Alpine-based systems such as postmarketOS, build with Docker and install over SSH. The phone needs compatible GTK, libadwaita, Pango and SQLite libraries. Replace `user@phone` with your SSH login and host.
-
-```sh
-sh build.sh
-bash install.sh user@phone
-```
-
-Docker builds for the host CPU by default. For an ARM64 phone on a different architecture, use `VANE_PLATFORM=linux/arm64 sh build.sh` for the first build. Docker needs ARM64 emulation for this.
+To try it before installing, run `WEATHER_FONTS=pkg/fonts target/release/vane` after the build.
 
 ### Background alerts
 
-Both install methods try to enable a systemd user timer that checks for US alerts about every 15 minutes. Without the timer, open Vane to check alerts.
+The installer tries to enable a systemd user timer that checks for US alerts about every 15 minutes. Without the timer, open Vane to check alerts.
 
 ## Development
 
 The [GTK interface](app/src/main.rs) and [weather data and cache](core/src/lib.rs) are written in Rust. Run `sh test.sh` with Docker to lint the code, run unit tests, validate the app metadata and test the interface under headless Phoc. Screenshots go in `target/look`.
+
+With [just](https://just.systems/) installed, `just` lists commands for these and other jobs, such as rebuilding the base map.
+
+To build for a phone from another computer, use Docker, then install over SSH:
+
+```sh
+sh build.sh
+sh install.sh user@phone
+```
+
+Docker builds for the host CPU by default. For an ARM64 phone on a different architecture, use `VANE_PLATFORM=linux/arm64 sh build.sh` for the first build. Docker needs ARM64 emulation for this.
+
+To release, set the new version in `app/Cargo.toml` and the [app metadata](pkg/io.github.solidsilver.Vane.metainfo.xml), commit, and push a matching tag such as `v0.1.0`. CI then drafts the release.
 
 ## Data sources
 
