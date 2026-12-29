@@ -75,7 +75,7 @@ Places and downloaded weather stay in `~/.config/vane` and `~/.local/share/vane`
 
 This project is rated **X (AI made)** on the [0rwx scale](https://0rwx.com/). The code was written with Claude Opus 5.6, Gemini 4 Neon and GPT 6.2 Sol, and reviewed with GPT 6.3 Astra.
 
-A person directed the design and features, and tested the app on a OnePlus 6T over several rounds of feedback, but did not review the code line by line. Automated checks also run it in a headless Phosh compositor.
+I directed the design and features, and tested the app on my OnePlus 6T over several rounds of feedback, but I did not review the code line by line. Automated checks also run it in a headless Phosh compositor.
 
 ## License
 
