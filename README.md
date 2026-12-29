@@ -69,9 +69,13 @@ Vane has no accounts, no analytics, and no server of its own. To get weather it 
 
 Places and downloaded weather stay in `~/.config/vane` and `~/.local/share/vane`, which only your user can open. Turning GPS off deletes the stored location and the downloads that could reveal it.
 
-## How it was made
+## AI use
 
-Vane was built largely with AI coding tools, mostly Claude Code. A person chose what to build, directed the design, and tried it on a real phone. Most of the code, tests, and docs were written by the tools.
+<a href="https://0rwx.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/ai-use/AI-X-dark.svg"><img src="docs/ai-use/AI-X-light.svg" alt="0rwx: X, AI made" width="96"></picture></a>
+
+This project is rated **X (AI made)** on the [0rwx scale](https://0rwx.com/). The code was written with Claude Opus 5.6, Gemini 4 Neon and GPT 6.2 Sol, and reviewed with GPT 6.3 Astra. A person directed it and tried it out, but did not review it line by line.
+
+The app is tested in a headless Phosh compositor, and is used on a OnePlus 6T.
 
 ## License
 
