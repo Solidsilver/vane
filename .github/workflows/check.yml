@@ -2,6 +2,7 @@ name: Check
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -12,7 +13,60 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - name: Check that versions agree
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml)"
+          grep -q "<release version=\"$version\"" pkg/*.metainfo.xml
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "v$version" = "$GITHUB_REF_NAME"; fi
       - run: docker build -t vane-build - < Dockerfile
-      - run: sh cargo.sh fmt --all --check
-      - run: sh cargo.sh clippy --workspace --all-targets --all-features -- -D warnings
-      - run: sh cargo.sh test --workspace
+      - run: sh test.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots
+          path: target/look
+          if-no-files-found: ignore
+
+  package:
+    strategy:
+      matrix:
+        include:
+          - { cpu: aarch64, runner: ubuntu-24.04-arm }
+          - { cpu: x86_64, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: sh package.sh
+      - run: sh test/package.sh dist/vane-${{ matrix.cpu }}.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vane-${{ matrix.cpu }}
+          path: dist/vane-${{ matrix.cpu }}.tar.gz
+          if-no-files-found: error
+
+  # A version tag makes a draft release, which a person then publishes
+  release:
+    if: github.ref_type == 'tag'
+    needs: [check, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: vane-*
+          merge-multiple: true
+      - run: sha256sum vane-*.tar.gz > SHA256SUMS
+      - name: Create or refresh the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          draft="$(gh release view "$TAG" --json isDraft --jq .isDraft || echo none)"
+          case "$draft" in
+            none) gh release create "$TAG" --draft --verify-tag --generate-notes vane-*.tar.gz SHA256SUMS ;;
+            true) gh release upload "$TAG" --clobber vane-*.tar.gz SHA256SUMS ;;
+            *) echo "Release $TAG is already published; not changing it" >&2; exit 1 ;;
+          esac

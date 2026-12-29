@@ -1,20 +1,27 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Installs the built Vane app and its alert timer for one user. No root needed.
 # Everything is checked before anything is replaced, and a failed install puts the old files back.
-#   install.sh              on this computer, from "cargo build --release"
-#   install.sh user@phone   on a phone over SSH, from "sh build.sh"
-set -euo pipefail
+#   install.sh              on this computer, from a release download or "cargo build --release"
+#   install.sh user@phone   on a phone over SSH, from a release download or "sh build.sh"
+set -eu
 cd "$(dirname "$0")"
-if [ $# -gt 0 ]; then
-  from=target/phone/release
-  run=(ssh -o ConnectTimeout=10 "$1")
-else
-  from=target/release
-  run=(sh -c)
+if [ -f vane ]; then from=. # a release download has the app beside this script
+elif [ $# -gt 0 ]; then from=target/phone/release
+else from=target/release
 fi
 [ -x "$from/vane" ] || { echo "$from/vane is missing. Build it first." >&2; exit 1; }
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$from" vane -C "$PWD/pkg" . |
-"${run[@]}" 'set -eu
+# Keeps macOS file attributes out of the package. BusyBox tar has no such option, and no need of it.
+plain=--no-xattrs
+tar $plain -cf /dev/null install.sh 2>/dev/null || plain=
+if [ $# -gt 0 ]; then
+  to=$1
+  run() { ssh -o ConnectTimeout=10 "$to" "$1"; }
+else
+  run() { sh -c "$1"; }
+fi
+COPYFILE_DISABLE=1 tar $plain -cf - "$from/vane" pkg |
+run "from=$from"'
+set -eu
 bin=$HOME/.local/bin
 share=$HOME/.local/share
 systemd=$HOME/.config/systemd/user
@@ -22,8 +29,10 @@ mkdir -p "$bin" "$share/applications" "$share/metainfo" "$share/icons/hicolor/sc
 stage=$(mktemp -d "$bin/.vane.XXXXXX")
 trap "rm -rf \"$stage\"" EXIT
 trap "exit 1" HUP INT TERM
-mkdir "$stage/new" "$stage/old"
-tar -C "$stage/new" -xf -
+mkdir "$stage/in" "$stage/old"
+tar -C "$stage/in" -xf -
+mv "$stage/in/pkg" "$stage/new"
+mv "$stage/in/$from/vane" "$stage/new/vane"
 cd "$stage/new"
 chmod 755 vane
 sed -i "s|^Exec=.*|Exec=$bin/vane|" io.github.solidsilver.Vane.desktop
@@ -42,7 +51,7 @@ vane $bin/vane"
 echo "$files" | while read -r from to; do
   [ -s "$from" ] || { echo "Missing from the package: $from. Nothing was changed." >&2; exit 1; }
 done
-libs=$(ldd ./vane 2>&1) || { echo "$libs" >&2; echo "Vane cannot run on this phone. Nothing was changed." >&2; exit 1; }
+libs=$(ldd ./vane 2>&1) || { echo "$libs" >&2; echo "Vane cannot run on this system. Nothing was changed." >&2; exit 1; }
 case $libs in
   *"not found"*) echo "$libs" | grep "not found" >&2; echo "Libraries are missing. Nothing was changed." >&2; exit 1;;
 esac
