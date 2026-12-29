@@ -8,7 +8,7 @@ A weather app for Linux phones and desktops that shows how much the forecast cou
 
 [![Check](https://img.shields.io/github/actions/workflow/status/Solidsilver/vane/check.yml?branch=main&label=check)](https://github.com/Solidsilver/vane/actions/workflows/check.yml) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-[Install](#install) · [Development](#development) · [Privacy](#privacy) · [AI use](#ai-use) · [Credits](CREDITS.md)
+[Install](#install) · [Development](#development) · [Data sources](#data-sources) · [Privacy](#privacy) · [AI use](#ai-use) · [Credits](CREDITS.md)
 
 </div>
 
@@ -30,7 +30,7 @@ cd vane
 
 ### On Linux
 
-You’ll need Rust 1.92 or newer, Cargo, a C compiler, CMake, pkg-config and glib-compile-resources. Install the development files for GTK 4.16+, libadwaita 1.10+, Pango 1.56+ and SQLite.
+You’ll need Rust 1.92 or newer, Cargo, a C compiler, CMake, pkg-config, and glib-compile-resources. Install the development files for GTK 4.16+, libadwaita 1.10+, Pango 1.56+ and SQLite.
 
 <details>
 <summary><strong>Packages for Alpine, Fedora and Arch</strong></summary>
@@ -72,9 +72,20 @@ Both install methods try to enable a systemd user timer that checks for US alert
 
 The [GTK interface](app/src/main.rs) and [weather data and cache](core/src/lib.rs) are written in Rust. Run `sh test.sh` with Docker to lint the code, run unit tests, validate the app metadata and test the interface under headless Phoc. Screenshots go in `target/look`.
 
+## Data sources
+
+- **Forecasts and place search:** [Open-Meteo](https://open-meteo.com/)
+- **Air quality and smoke forecast:** [CAMS](https://ads.atmosphere.copernicus.eu/), through [Open-Meteo](https://open-meteo.com/en/docs/air-quality-api)
+- **US alerts and station readings:** [National Weather Service](https://www.weather.gov/)
+- **Radar and satellite images:** NOAA, through the [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/)
+- **Smoke plumes:** [NOAA Hazard Mapping System](https://www.ospo.noaa.gov/products/land/hms.html)
+- **Base map:** [Natural Earth](https://www.naturalearthdata.com/), [GeoNames](https://www.geonames.org/), and the [US Census Bureau](https://www.census.gov/geographies/mapping-files/time-series/geo/cartographic-boundary.html)
+
+See [CREDITS.md](CREDITS.md) for the license terms.
+
 ## Privacy
 
-Vane has no accounts, analytics or server of its own. It sends place searches and forecast coordinates to Open-Meteo. It also sends coordinates to the US National Weather Service for places that may be in its coverage area. Map requests can reveal the area you’re viewing to Open-Meteo, NOAA and the Iowa Environmental Mesonet.
+Vane has no accounts, analytics, or server of its own. It sends place searches and forecast coordinates to Open-Meteo. It also sends coordinates to the US National Weather Service for places that may be in its coverage area. Map requests can reveal the area you’re viewing to Open-Meteo, NOAA, and the Iowa Environmental Mesonet.
 
 GPS is off by default. When you turn it on, Vane rounds latitude and longitude to two decimal places before saving or sending them. Turning it off clears the saved location and associated cache entries.
 
